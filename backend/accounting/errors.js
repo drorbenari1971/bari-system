@@ -9,14 +9,16 @@ export class AccountingError extends Error {
    * @param {boolean} [info.retryable] true for temporary failures (rate limit, 5xx, network)
    * @param {number} [info.status]     HTTP status, when there was one
    * @param {number} [info.retryAfterMs] provider's own "try again after"
+   * @param {object} [info.details]  data the screen needs to act on the error (sent with it)
    */
-  constructor(message, { code = 'error', retryable = false, status, retryAfterMs } = {}) {
+  constructor(message, { code = 'error', retryable = false, status, retryAfterMs, details } = {}) {
     super(message);
     this.name = 'AccountingError';
     this.code = code;
     this.retryable = retryable;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.details = details;
   }
 }
 

@@ -14,6 +14,7 @@ import * as customers from '../accounting/customersQuery.js';
 import { dashboard } from '../accounting/bi.js';
 import * as orders from '../accounting/orders.js';
 import * as customerDelete from '../accounting/customerDelete.js';
+import { findCustomerMatches } from '../accounting/customerMatch.js';
 import { CUSTOMER_SYNC_MINUTES } from '../accounting/polling.js';
 import { AccountingError } from '../accounting/errors.js';
 
@@ -26,7 +27,7 @@ const wrap = (fn) => async (req, res, next) => {
     await fn(req, res);
   } catch (err) {
     if (err instanceof AccountingError) {
-      return res.status(err.status && err.status < 500 ? err.status : STATUS_BY_CODE[err.code] ?? 502).json({ error: err.message, code: err.code });
+      return res.status(err.status && err.status < 500 ? err.status : STATUS_BY_CODE[err.code] ?? 502).json({ error: err.message, code: err.code, ...(err.details ? { details: err.details } : {}) });
     }
     next(err);
   }
@@ -136,6 +137,12 @@ router.get('/customers', wrap(async (req, res) => {
   const { q, segment, sort, page, pageSize } = req.query;
   res.json({ ...customers.listCustomers({ q, segment, sort, page, pageSize }), summary: customers.customersSummary() });
 }));
+
+// "הזמנה חדשה": is the customer being typed already in the system? (phone, then email, then name)
+router.get('/customers/match', (req, res) => {
+  const { name, mobile, email } = req.query;
+  res.json(findCustomerMatches({ name: String(name ?? ''), mobile: String(mobile ?? ''), email: String(email ?? '') }));
+});
 
 router.get('/customers/export.csv', wrap(async (req, res) => {
   const { q, segment, sort } = req.query;

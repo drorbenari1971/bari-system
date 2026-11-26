@@ -14,6 +14,7 @@ import { getProvider } from './providers/index.js';
 import { upsertCustomerRecord } from './customerStore.js';
 import { upsertDocument } from './documentStore.js';
 import { linkIdentities } from './identity.js';
+import { assertNewCustomer } from './customerMatch.js';
 import { normalizePhone, normalizeEmail, normalizeName } from './model.js';
 import * as queue from './queue.js';
 import { kick } from './worker.js';
@@ -218,6 +219,8 @@ export async function submitOrder(connectionId, orderKey, input) {
   let row = byKey(orderKey);
   if (row && ['issued', 'issuing', 'uncertain'].includes(row.status)) return orderView(row); // never issue twice
   const order = normalizeOrder(conn.id, input);
+  // The last line of defense against duplicates: re-checked now, before anything is saved or created.
+  if (order.customer.mode === 'new' && !row?.customer_external_id) assertNewCustomer(order.customer);
   if (row) {
     // A failed or interrupted order is continued: keep the client already created at the provider.
     if (row.customer_external_id && order.customer.mode === 'new') {

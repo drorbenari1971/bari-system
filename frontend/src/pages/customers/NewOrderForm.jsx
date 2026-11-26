@@ -2,8 +2,13 @@
 // and a receipt issued in Morning. Preview first; issuing asks for a final confirmation, because a
 // receipt cannot be deleted. Each opened form has its own order key, so a repeated submit never
 // issues a second receipt.
-import { useEffect, useMemo, useState } from 'react';
-import { Plus, Trash2, Eye, FileCheck2, Search, AlertTriangle, CheckCircle2, ExternalLink, RotateCcw } from 'lucide-react';
+//
+// The customer step finds the right path by itself: while a new customer is typed, an existing one
+// with the same phone, email or name is found (GET /customers/match) and the form moves to it; a search
+// that finds nobody offers to continue as a new customer with what was typed. The server checks again
+// on submit, so a duplicate customer is never created.
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Plus, Trash2, Eye, FileCheck2, Search, AlertTriangle, CheckCircle2, ExternalLink, RotateCcw, Info, X, UserPlus } from 'lucide-react';
 import { api } from '../../api.js';
 import { Modal, ErrorNote, Spinner } from '../../components/ui.jsx';
 import { parseAmount, amountToInput, toDateInput } from '../../financeSummary.js';
@@ -17,6 +22,20 @@ const PAYMENT_OPTIONS = [
   { id: 'card', label: 'כרטיס אשראי', method: 'card', app: '' },
   { id: 'other', label: 'אחר', method: 'other', app: '' },
 ];
+const MATCH_DELAY_MS = 400;
+const EMPTY_CUSTOMER = { name: '', mobile: '', email: '', address: '', city: '', taxId: '', remarks: '' };
+const MATCH_LABEL = { phone: 'אותו טלפון', email: 'אותו מייל', name: 'אותו שם' };
+const digitsOf = (v) => String(v ?? '').replace(/\D/g, '');
+const looksLikeEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v ?? '').trim());
+
+/** Text typed in the customer search, put in the matching field of a new customer. */
+function fieldsFromSearch(text) {
+  const v = text.trim();
+  if (v.includes('@')) return { email: v };
+  if (/^[\d\s\-+()]+$/.test(v) && digitsOf(v).length >= 7) return { mobile: v };
+  return { name: v };
+}
+
 const emptyLine = () => ({ key: crypto.randomUUID(), itemId: '', description: '', quantity: '1', price: '' });
 const lineTotal = (l) => {
   const q = Number(l.quantity);
@@ -34,17 +53,60 @@ function Field({ label, children, hint }) {
   );
 }
 
-/** Pick an existing customer by searching the synced customers. */
-function CustomerPicker({ value, onChange }) {
+/** A short, non-blocking message above the customer fields. */
+function Banner({ notice, onClose }) {
+  if (!notice) return null;
+  const tone = notice.tone === 'warn' ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-sky-200 bg-sky-50 text-sky-900';
+  return (
+    <div className={`mb-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-sm ${tone}`} role="status">
+      {notice.tone === 'warn' ? <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> : <Info className="mt-0.5 h-4 w-4 shrink-0" />}
+      <span className="flex-1">{notice.text}</span>
+      <button type="button" className="-m-1 p-1 opacity-60 hover:opacity-100" onClick={onClose} aria-label="סגירת ההודעה"><X className="h-3.5 w-3.5" /></button>
+    </div>
+  );
+}
+
+/** Several possible matches: the owner picks one (or goes on with a new customer). */
+function Candidates({ found, onPick, onDismiss }) {
+  if (!found?.customers.length) return null;
+  return (
+    <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+      <div className="mb-2 flex items-start justify-between gap-2">
+        <span className="font-medium">
+          {found.customers.length === 1 ? 'יש במערכת לקוח' : `יש במערכת ${found.customers.length} לקוחות`} עם {MATCH_LABEL[found.match]}. אם זה אחד מהם, בחרו אותו:
+        </span>
+        <button type="button" className="-m-1 p-1 opacity-60 hover:opacity-100" onClick={onDismiss} aria-label="סגירה"><X className="h-3.5 w-3.5" /></button>
+      </div>
+      <ul className="divide-y divide-amber-100 overflow-hidden rounded-lg border border-amber-100 bg-surface">
+        {found.customers.map((c) => (
+          <li key={c.id}>
+            <button type="button" className="w-full px-3 py-2 text-right text-charcoal-800 hover:bg-sage-50/60" onClick={() => onPick(c)}>
+              <span className="font-medium" dir="auto">{c.name || 'ללא שם'}</span>
+              <span className="text-xs text-charcoal-500">{c.phone && <span dir="ltr"> · {c.phone}</span>}{c.email && <span dir="ltr"> · {c.email}</span>} · {c.purchases} רכישות</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+      {found.match === 'name' && <p className="mt-2 text-xs">לקוח אחר עם אותו שם? הוסיפו טלפון או מייל והמשיכו כלקוח חדש.</p>}
+    </div>
+  );
+}
+
+/** Pick an existing customer by searching the synced customers; nobody found: continue as a new customer. */
+function CustomerPicker({ value, onChange, onCreateNew }) {
   const [q, setQ] = useState('');
-  const [results, setResults] = useState([]);
+  const [results, setResults] = useState({ q: null, items: [] });
   useEffect(() => {
     if (value) return undefined;
+    const query = q.trim();
     const t = setTimeout(() => {
-      api.get(`/accounting/customers?${new URLSearchParams({ q: q.trim(), pageSize: '8', sort: 'last_purchase' })}`).then((r) => setResults(r.items)).catch(() => setResults([]));
+      api.get(`/accounting/customers?${new URLSearchParams({ q: query, pageSize: '8', sort: 'last_purchase' })}`)
+        .then((r) => setResults({ q: query, items: r.items }))
+        .catch(() => setResults({ q: query, items: [] }));
     }, 250);
     return () => clearTimeout(t);
   }, [q, value]);
+  const notFound = !!q.trim() && results.q === q.trim() && !results.items.length;
 
   if (value) {
     return (
@@ -58,10 +120,17 @@ function CustomerPicker({ value, onChange }) {
     <div>
       <div className="relative">
         <Search className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-charcoal-400" />
-        <input className="input pr-9" placeholder="חיפוש לפי שם, טלפון או מייל" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input autoFocus className="input pr-9" placeholder="חיפוש לפי שם, טלפון או מייל" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
+      {notFound ? (
+        <div className="mt-2 rounded-xl border border-charcoal-100 px-3 py-3 text-sm">
+          <p className="text-charcoal-600">לא נמצא לקוח במערכת.</p>
+          <button type="button" className="btn-secondary mt-2 px-3 py-1.5" onClick={() => onCreateNew(q)}><UserPlus className="h-4 w-4" /> צור כלקוח חדש</button>
+          <p className="mt-1 text-xs text-charcoal-400">מה שהקלדתם יועבר לטופס הלקוח החדש.</p>
+        </div>
+      ) : (
       <ul className="mt-2 max-h-48 divide-y divide-charcoal-100 overflow-y-auto rounded-xl border border-charcoal-100 text-sm">
-        {results.map((c) => (
+        {results.items.map((c) => (
           <li key={c.id}>
             <button type="button" className="w-full px-3 py-2 text-right hover:bg-sage-50/60" onClick={() => onChange(c)}>
               <span dir="auto">{c.name || 'ללא שם'}</span>
@@ -69,8 +138,9 @@ function CustomerPicker({ value, onChange }) {
             </button>
           </li>
         ))}
-        {!results.length && <li className="px-3 py-2 text-charcoal-400">אין תוצאות</li>}
+        {!results.items.length && <li className="px-3 py-2 text-charcoal-400">{results.q === null ? 'מחפש…' : 'אין לקוחות עדיין'}</li>}
       </ul>
+      )}
     </div>
   );
 }
@@ -82,7 +152,10 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
   const [catalog, setCatalog] = useState([]);
   const [mode, setMode] = useState(presetCustomer ? 'existing' : 'new');
   const [picked, setPicked] = useState(presetCustomer);
-  const [nc, setNc] = useState({ name: '', mobile: '', email: '', address: '', city: '', taxId: '', remarks: '' });
+  const [nc, setNc] = useState(EMPTY_CUSTOMER);
+  const [notice, setNotice] = useState(null);
+  const [candidates, setCandidates] = useState(null);
+  const checkedKey = useRef('');
   const [lines, setLines] = useState([emptyLine()]);
   const [pay, setPay] = useState({ option: 'Bit', date: today, reference: '' });
   const [receipt, setReceipt] = useState({ date: today, description: '', remarks: '', sendEmail: false });
@@ -102,6 +175,36 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
     }).catch((e) => setError(e.message));
   }, [open]);
   useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
+
+  const switchToExisting = (customer, text) => {
+    setPicked(customer); setMode('existing'); setCandidates(null);
+    setNotice(text ? { tone: 'info', text } : null);
+  };
+  const createNewFrom = (text) => {
+    setNc((cur) => ({ ...cur, ...fieldsFromSearch(text) }));
+    setPicked(null); setMode('new');
+    setNotice({ tone: 'info', text: 'עברנו ל"לקוח חדש" עם מה שהקלדתם. השלימו את שאר הפרטים.' });
+  };
+
+  // While a new customer is typed: is it someone the system already knows? Each combination of name,
+  // phone and email is checked once, so going back to "לקוח חדש" by hand does not jump away again.
+  useEffect(() => {
+    if (!open || mode !== 'new') return undefined;
+    const key = [nc.name, nc.mobile, nc.email].map((v) => v.trim()).join('|');
+    if (key === checkedKey.current) return undefined;
+    const worthChecking = digitsOf(nc.mobile).length >= 9 || looksLikeEmail(nc.email) || nc.name.trim().length >= 2;
+    if (!worthChecking) { checkedKey.current = key; setCandidates(null); return undefined; }
+    let cancelled = false;
+    const t = setTimeout(() => {
+      checkedKey.current = key;
+      api.get(`/accounting/customers/match?${new URLSearchParams({ name: nc.name, mobile: nc.mobile, email: nc.email })}`).then((r) => {
+        if (cancelled) return;
+        if (r.auto) switchToExisting(r.customers[0], 'נראה שהלקוח כבר קיים במערכת. עברנו ללקוח הקיים, ופרטי ההזמנה נשארו כמו שהם.');
+        else setCandidates(r.customers.length ? r : null);
+      }).catch(() => {});
+    }, MATCH_DELAY_MS);
+    return () => { cancelled = true; clearTimeout(t); };
+  }, [open, mode, nc.name, nc.mobile, nc.email]);
 
   const total = useMemo(() => lines.reduce((n, l) => n + lineTotal(l), 0), [lines]);
   const customerEmail = mode === 'existing' ? picked?.email : nc.email.trim();
@@ -140,7 +243,14 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
       setResult(r);
       setConfirming(false);
       if (r.status === 'issued') onIssued?.(r);
-    } catch (e) { setError(e.message); setConfirming(false); } finally { setBusy(null); }
+    } catch (e) {
+      setConfirming(false);
+      // The server found the customer after all (checked again on submit): nothing was created.
+      if (e.code === 'duplicate_customer' && e.details?.customers?.length) {
+        if (e.details.customers.length === 1) switchToExisting(e.details.customers[0], 'הלקוח כבר קיים במערכת ולכן לא נוצר לקוח חדש. עברנו ללקוח הקיים: בדקו והפיקו את הקבלה.');
+        else { setCandidates(e.details); setNotice({ tone: 'warn', text: e.message }); }
+      } else setError(e.message);
+    } finally { setBusy(null); }
   };
 
   const reconcile = async () => {
@@ -155,7 +265,7 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
   const reset = () => {
     setOrderKey(crypto.randomUUID());
     setMode('new'); setPicked(null);
-    setNc({ name: '', mobile: '', email: '', address: '', city: '', taxId: '', remarks: '' });
+    setNc(EMPTY_CUSTOMER); setNotice(null); setCandidates(null); checkedKey.current = '';
     setLines([emptyLine()]); setPay({ option: 'Bit', date: today, reference: '' });
     setReceipt({ date: today, description: '', remarks: '', sendEmail: false });
     setResult(null); setPreviewUrl(null); setConfirming(false); setError(null);
@@ -209,11 +319,13 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
               <h4 className="font-semibold">1. לקוח</h4>
               <div className="flex rounded-xl border border-charcoal-200 p-0.5 text-sm">
                 {[['new', 'לקוח חדש'], ['existing', 'לקוח קיים']].map(([id, label]) => (
-                  <button key={id} type="button" onClick={() => setMode(id)} className={`rounded-lg px-3 py-1 ${mode === id ? 'bg-sage-600 text-white' : 'text-charcoal-600'}`}>{label}</button>
+                  <button key={id} type="button" onClick={() => { setMode(id); setNotice(null); }} className={`rounded-lg px-3 py-1 ${mode === id ? 'bg-sage-600 text-white' : 'text-charcoal-600'}`}>{label}</button>
                 ))}
               </div>
             </div>
-            {mode === 'existing' ? <CustomerPicker value={picked} onChange={setPicked} /> : (
+            <Banner notice={notice} onClose={() => setNotice(null)} />
+            {mode === 'new' && <Candidates found={candidates} onPick={(c) => switchToExisting(c, 'עברנו ללקוח הקיים שבחרתם. פרטי ההזמנה נשארו כמו שהם.')} onDismiss={() => setCandidates(null)} />}
+            {mode === 'existing' ? <CustomerPicker value={picked} onChange={(c) => { setPicked(c); setNotice(null); }} onCreateNew={createNewFrom} /> : (
               <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 <Field label="שם מלא *"><input className="input" value={nc.name} onChange={(e) => setNc({ ...nc, name: e.target.value })} /></Field>
                 <Field label="נייד"><input className="input" dir="ltr" inputMode="tel" value={nc.mobile} onChange={(e) => setNc({ ...nc, mobile: e.target.value })} placeholder="050-0000000" /></Field>
