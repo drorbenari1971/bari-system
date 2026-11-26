@@ -38,7 +38,7 @@ export default function ContentGenerator() {
     if (dirty) await save();
     const { post: p, demo } = await api.post(`/posts/${post.id}/images`, { image_prompt: post.image_prompt });
     setPost(p);
-    setDemoNote(demo ? 'התמונות הן placeholder – הוסיפו OPENAI_API_KEY כדי לייצר תמונות אמיתיות.' : null);
+    setDemoNote(demo ? 'התמונות הן placeholder – הוסיפו ANTHROPIC_API_KEY (עיצוב גרפי של Claude) או OPENAI_API_KEY (צילומים) בקובץ backend/.env.' : null);
     loadDrafts();
   });
 
@@ -146,10 +146,10 @@ export default function ContentGenerator() {
             onChange={(p) => { setPost(p); setDirty(true); }}
           />
           <div className="mt-5">
-            <label className="label flex items-center gap-1.5"><Wand2 className="h-3.5 w-3.5" /> תיאור התמונה (Prompt – נכתב ע״י Claude, ניתן לעריכה)</label>
+            <label className="label flex items-center gap-1.5"><Wand2 className="h-3.5 w-3.5" /> הנחיה לתמונה (נכתבה על ידי Claude, אפשר לערוך: למשל "גרפיקת מבצע עם המחיר ₪99")</label>
             <textarea
-              dir="ltr"
-              className="input min-h-[70px] text-left font-mono text-xs"
+              dir="auto"
+              className="input min-h-[70px] text-xs"
               value={post.image_prompt}
               onChange={(e) => { setPost({ ...post, image_prompt: e.target.value }); setDirty(true); }}
             />

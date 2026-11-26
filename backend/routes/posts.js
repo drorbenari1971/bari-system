@@ -4,7 +4,7 @@ import path from 'node:path';
 import { db, getPost, hydratePost, updatePost, MEDIA_DIR, nowIso } from '../db.js';
 import { PRODUCTS, TONES } from '../constants.js';
 import { generatePostCopy } from '../services/claude.js';
-import { generatePostImages } from '../services/images.js';
+import { generatePostImages, imageProvider } from '../services/images.js';
 import { publishNow } from '../scheduler.js';
 
 const router = Router();
@@ -31,7 +31,7 @@ router.get('/:id', (req, res) => {
 router.post('/generate', wrap(async (req, res) => {
   const { product, tone, notes = '' } = req.body;
   if (!PRODUCTS[product] || !TONES[tone]) return res.status(400).json({ error: 'יש לבחור מוצר וטון' });
-  const copy = await generatePostCopy({ product, tone, notes });
+  const copy = await generatePostCopy({ product, tone, notes, imageStyle: imageProvider() === 'claude' ? 'graphic' : 'photo' });
   const { lastInsertRowid } = db.prepare(`
     INSERT INTO posts (product, tone, headline, body, cta, hashtags, image_prompt)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -45,7 +45,7 @@ router.post('/:id/images', wrap(async (req, res) => {
   if (!post) return res.status(404).json({ error: 'פוסט לא נמצא' });
   const prompt = (req.body.image_prompt ?? post.image_prompt).trim();
   if (!prompt) return res.status(400).json({ error: 'חסר תיאור תמונה' });
-  const imgs = await generatePostImages({ postId: post.id, prompt, product: post.product });
+  const imgs = await generatePostImages({ postId: post.id, prompt, product: post.product, post });
   removeMedia(post.image_feed, post.image_story);
   res.json({ post: updatePost(post.id, { image_prompt: prompt, image_feed: imgs.feed, image_story: imgs.story }), demo: imgs.demo });
 }));

@@ -1,19 +1,36 @@
 // Image generation: Facebook feed (1:1, 1080x1080) + Instagram story (9:16, 1080x1920).
-// Uses the OpenAI Images API when OPENAI_API_KEY is set; otherwise writes branded SVG placeholders.
+// Two providers (IMAGE_PROVIDER in .env):
+//   claude: Claude designs a branded graphic (text, colors, layout), drawn by graphicDesign.js.
+//           The default when OPENAI_API_KEY is not set.
+//   openai: photos from the OpenAI Images API.
+// With neither key, writes branded SVG placeholders.
 import fs from 'node:fs';
 import path from 'node:path';
 import { env } from '../config.js';
 import { MEDIA_DIR } from '../db.js';
 import { PRODUCTS } from '../constants.js';
+import { claudeConfigured, designGraphic } from './claude.js';
+import { normalizeSpec, renderPng } from './graphicDesign.js';
 
-export const imagesConfigured = () => !!env('OPENAI_API_KEY');
+/** 'claude' (designed graphics) or 'openai' (photos). */
+export const imageProvider = () => {
+  const chosen = env('IMAGE_PROVIDER').toLowerCase();
+  if (chosen === 'claude' || chosen === 'openai') return chosen;
+  return env('OPENAI_API_KEY') ? 'openai' : 'claude';
+};
+export const imagesConfigured = () => (imageProvider() === 'openai' ? !!env('OPENAI_API_KEY') : claudeConfigured());
+
+// Replaceable in tests.
+const deps = { designGraphic };
+export const _setImageDeps = (over) => Object.assign(deps, over);
 
 const FORMATS = {
   feed: { width: 1080, height: 1080 },
   story: { width: 1080, height: 1920 },
 };
 
-export async function generatePostImages({ postId, prompt, product }) {
+/** post: the post's texts, used by the Claude designer. prompt: the image prompt or design brief. */
+export async function generatePostImages({ postId, prompt, product, post = {} }) {
   if (!imagesConfigured()) {
     return {
       feed: writePlaceholder(postId, 'feed', product, prompt),
@@ -21,11 +38,24 @@ export async function generatePostImages({ postId, prompt, product }) {
       demo: true,
     };
   }
+  if (imageProvider() === 'claude') return designImages(postId, { ...post, product }, prompt);
   const [feed, story] = await Promise.all([
     generateOne(postId, 'feed', prompt),
     generateOne(postId, 'story', `${prompt}. Vertical composition with the product in the lower-middle third and calm negative space at the top.`),
   ]);
   return { feed, story, demo: false };
+}
+
+/** One design from Claude, drawn in both sizes. */
+async function designImages(postId, post, brief) {
+  const spec = normalizeSpec(await deps.designGraphic({ post, brief }) ?? {});
+  const [feed, story] = await Promise.all(['feed', 'story'].map(async (kind) => {
+    const file = `post-${postId}-${kind}-${Date.now()}.png`;
+    fs.writeFileSync(path.join(MEDIA_DIR, file), await renderPng(spec, kind));
+    return `/media/${file}`;
+  }));
+  console.log(`[images] post ${postId}: Claude design (${spec.layout}, ${spec.palette})`);
+  return { feed, story, demo: false, design: spec };
 }
 
 async function generateOne(postId, kind, prompt) {
