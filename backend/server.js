@@ -19,6 +19,7 @@ import leadsRouter from './routes/leads.js';
 import { airtableConfigured } from './services/airtable.js';
 import accountingRouter from './routes/accounting.js';
 import { startAccounting } from './accounting/index.js';
+import { startWhatsappExpenses, whatsappConfigured } from './services/whatsappExpenses.js';
 
 if (env('SEED_DEMO', 'true') === 'true') {
   seedDemoIfEmpty();
@@ -52,6 +53,7 @@ app.get('/api/status', (req, res) => {
     instagram: igConfigured(),
     imageHosting: cloudinaryConfigured(),
     airtable: airtableConfigured(),
+    whatsappExpenses: whatsappConfigured(),
     model: env('CLAUDE_MODEL', 'claude-opus-5-5'),
     hasDemoData: db.prepare('SELECT (SELECT COUNT(*) FROM posts WHERE is_demo = 1) + (SELECT COUNT(*) FROM tasks WHERE is_demo = 1) + (SELECT COUNT(*) FROM transactions WHERE is_demo = 1) AS n').get().n > 0,
   });
@@ -117,4 +119,5 @@ app.listen(PORT, '127.0.0.1', () => {
   if (!fs.existsSync(DIST)) console.log('  (frontend not built yet - run setup.bat, or dev.bat for hot-reload on :5173)');
   startScheduler();
   startAccounting();
+  startWhatsappExpenses();
 });

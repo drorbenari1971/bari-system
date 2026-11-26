@@ -1,33 +1,13 @@
 import { Router } from 'express';
-import { db, nowIso } from '../db.js';
+import { db } from '../db.js';
 import { providerIncome } from '../accounting/financeIncome.js';
+import {
+  parseTransaction, hydrateTransaction, getTransaction, insertTransaction, updateTransaction,
+} from '../financeStore.js';
+import { whatsappStatus, retryIntake, dismissIntake } from '../services/whatsappExpenses.js';
 
 const router = Router();
-const MAX_AMOUNT_AGOROT = 100_000_000_000; // 1 billion NIS: catches typos
 const MAX_TEXT = 60;
-
-const isRealDate = (d) => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(d ?? '')) return false;
-  const parsed = new Date(`${d}T00:00:00Z`);
-  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === d;
-};
-
-// Returns clean fields, or { error } with a message for the user.
-function parseTransaction(body) {
-  const { kind, date, category, subcategory = '', amount_agorot: amount } = body;
-  if (!['income', 'expense'].includes(kind)) return { error: 'יש לבחור הכנסה או הוצאה' };
-  if (!isRealDate(date)) return { error: 'תאריך לא תקין' };
-  const cat = String(category ?? '').trim();
-  const sub = kind === 'expense' ? String(subcategory ?? '').trim() : '';
-  if (!cat) return { error: kind === 'income' ? 'יש לבחור מוצר או סיווג' : 'יש לבחור סוג הוצאה' };
-  if (cat.length > MAX_TEXT || sub.length > MAX_TEXT) return { error: `עד ${MAX_TEXT} תווים בכל שדה` };
-  if (!Number.isSafeInteger(amount) || amount <= 0) return { error: 'הסכום חייב להיות גדול מאפס' };
-  if (amount > MAX_AMOUNT_AGOROT) return { error: 'הסכום גדול מדי, בדקו שאין טעות הקלדה' };
-  return { kind, date, category: cat, subcategory: sub, amount_agorot: amount };
-}
-
-const hydrate = (row) => ({ ...row, source: 'manual', is_demo: !!row.is_demo });
-const getRow = (id) => db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
 
 router.get('/transactions', (req, res) => {
   const { from, to, kind } = req.query;
@@ -37,7 +17,7 @@ router.get('/transactions', (req, res) => {
   if (to) { sql += ' AND date <= ?'; args.push(String(to)); }
   if (kind) { sql += ' AND kind = ?'; args.push(String(kind)); }
   sql += ' ORDER BY date DESC, id DESC';
-  const manual = db.prepare(sql).all(...args).map(hydrate);
+  const manual = db.prepare(sql).all(...args).map(hydrateTransaction);
   // Income from Morning is read from the synced receipts (read-only here), never copied.
   const morning = kind === 'expense' ? [] : providerIncome({ from: from ? String(from) : null, to: to ? String(to) : null });
   res.json([...manual, ...morning].sort((a, b) => b.date.localeCompare(a.date)));
@@ -46,20 +26,15 @@ router.get('/transactions', (req, res) => {
 router.post('/transactions', (req, res) => {
   const t = parseTransaction(req.body);
   if (t.error) return res.status(400).json({ error: t.error });
-  const { lastInsertRowid } = db.prepare(
-    'INSERT INTO transactions (kind, date, category, subcategory, amount_agorot) VALUES (?, ?, ?, ?, ?)',
-  ).run(t.kind, t.date, t.category, t.subcategory, t.amount_agorot);
-  res.json(hydrate(getRow(lastInsertRowid)));
+  res.json(insertTransaction(t));
 });
 
 router.put('/transactions/:id', (req, res) => {
-  const row = getRow(req.params.id);
+  const row = getTransaction(req.params.id);
   if (!row) return res.status(404).json({ error: 'הרשומה לא נמצאה' });
   const t = parseTransaction({ ...row, ...req.body });
   if (t.error) return res.status(400).json({ error: t.error });
-  db.prepare('UPDATE transactions SET kind = ?, date = ?, category = ?, subcategory = ?, amount_agorot = ?, updated_at = ? WHERE id = ?')
-    .run(t.kind, t.date, t.category, t.subcategory, t.amount_agorot, nowIso(), row.id);
-  res.json(hydrate(getRow(row.id)));
+  res.json(updateTransaction(row.id, t));
 });
 
 router.delete('/transactions/:id', (req, res) => {
@@ -92,6 +67,18 @@ router.post('/types', (req, res) => {
 // Removes only the sample rows, so real entries are not mixed with them in the totals.
 router.delete('/demo', (req, res) => {
   db.prepare('DELETE FROM transactions WHERE is_demo = 1').run();
+  res.json({ ok: true });
+});
+
+// Invoices sent on WhatsApp: connection state and the ones that need attention.
+router.get('/whatsapp', (req, res) => res.json(whatsappStatus()));
+
+router.post('/whatsapp/intake/:id/retry', async (req, res, next) => {
+  try { res.json(await retryIntake(Number(req.params.id))); } catch (e) { next(e); }
+});
+
+router.delete('/whatsapp/intake/:id', (req, res) => {
+  dismissIntake(Number(req.params.id));
   res.json({ ok: true });
 });
 

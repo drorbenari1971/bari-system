@@ -173,6 +173,30 @@ const addColumn = (table, column, definition) => {
 for (const col of ['platforms', 'facebook_url', 'phone', 'email']) addColumn('leads', col, "TEXT NOT NULL DEFAULT ''");
 addColumn('lead_posts', 'platform', "TEXT NOT NULL DEFAULT ''");
 
+// Expense details read from invoices (sent on WhatsApp or typed in the form).
+for (const col of ['supplier', 'payment_method', 'invoice_number', 'receipt_file']) addColumn('transactions', col, "TEXT NOT NULL DEFAULT ''");
+addColumn('transactions', 'source', "TEXT NOT NULL DEFAULT 'manual'");   // manual | whatsapp
+addColumn('transactions', 'needs_review', 'INTEGER NOT NULL DEFAULT 0'); // read with low confidence: check it
+
+// Every invoice that arrived on WhatsApp, including the ones that were not added, so nothing is lost
+// and the same message is never added twice.
+db.exec(`
+CREATE TABLE IF NOT EXISTS expense_intake (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id     TEXT NOT NULL UNIQUE,
+  received_at    TEXT NOT NULL,
+  file           TEXT NOT NULL DEFAULT '',        -- /media/invoices/...
+  mime_type      TEXT NOT NULL DEFAULT '',
+  caption        TEXT NOT NULL DEFAULT '',
+  status         TEXT NOT NULL DEFAULT 'pending', -- pending | added | review | duplicate | not_invoice | failed
+  transaction_id INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+  extracted      TEXT NOT NULL DEFAULT '{}',      -- JSON read by Claude
+  error          TEXT NOT NULL DEFAULT '',
+  updated_at     TEXT NOT NULL DEFAULT ${NOW}
+);
+CREATE INDEX IF NOT EXISTS idx_expense_intake_status ON expense_intake(status, received_at);
+`);
+
 export const nowIso = () => new Date().toISOString();
 
 const parseJson = (s, fallback) => {

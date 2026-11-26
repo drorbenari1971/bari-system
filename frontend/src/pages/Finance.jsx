@@ -2,7 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ResponsiveContainer, BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ReferenceLine,
 } from 'recharts';
-import { TrendingUp, TrendingDown, Wallet, Percent, Plus, Pencil, Trash2, Receipt, ExternalLink } from 'lucide-react';
+import {
+  TrendingUp, TrendingDown, Wallet, Percent, Plus, Pencil, Trash2, Receipt, ExternalLink, Image as ImageIcon, MessageCircle, RotateCw, X,
+} from 'lucide-react';
 import { api } from '../api.js';
 import { useStatus, useTheme } from '../App.jsx';
 import { PRODUCTS } from '../constants.js';
@@ -13,6 +15,7 @@ import { Card, DemoBadge, Empty, ErrorNote, Modal, Notice, Spinner, StatCard } f
 
 const EXPENSE_TYPES = ['חשמל', 'מים', 'מערכות טכנולוגיות', 'מנויים', 'חומרי גלם', 'שליחויות', 'אריזות', 'שכירות', 'שיווק ופרסום', 'שכר', 'אחר'];
 const INCOME_TYPES = [...PRODUCTS.map((p) => p.label), 'אחר'];
+const EXPENSE_CLASSES = ['הוצאה שוטפת', 'ציוד / רכוש קבוע', 'הוצאה חד-פעמית'];
 const KIND_LABEL = { income: 'הכנסה', expense: 'הוצאה' };
 const NEW_TYPE = '__new__';
 const PAGE_SIZE = 50;
@@ -211,6 +214,8 @@ export default function Finance() {
         </>
       )}
 
+      <WhatsappInbox onChanged={load} />
+
       <Card title="הוספת רשומה">
         <TransactionForm key="new" onSaved={load} />
       </Card>
@@ -227,10 +232,10 @@ export default function Finance() {
         )}
       >
         {shown.length ? (
-          <table className="w-full min-w-[640px] text-sm">
+          <table className="w-full min-w-[900px] text-sm">
             <thead className="bg-sage-50/60 text-xs text-charcoal-500">
               <tr>
-                {['תאריך', 'סוג', 'מוצר / סוג הוצאה', 'סיווג', 'סכום', ''].map((h) => <th key={h} className="px-4 py-2.5 text-right font-medium">{h}</th>)}
+                {['תאריך', 'סוג', 'מוצר / סוג הוצאה', 'ספק', 'סיווג', 'אמצעי תשלום', 'סכום', ''].map((h) => <th key={h} className="px-4 py-2.5 text-right font-medium">{h}</th>)}
               </tr>
             </thead>
             <tbody className="divide-y divide-charcoal-100">
@@ -241,14 +246,19 @@ export default function Finance() {
                   <td className="px-4 py-2.5 font-medium">
                     {r.category} {r.is_demo && <DemoBadge />}
                     {r.source === 'morning' && <span className="chip mr-1 bg-sky-50 text-sky-700" title="נקרא מהקבלות ב-Morning. משנים אותו ב-Morning">מ-Morning</span>}
+                    {r.source === 'whatsapp' && <span className="chip mr-1 bg-sage-50 text-sage-700" title="נקרא מחשבונית שנשלחה בווטסאפ">מווטסאפ</span>}
+                    {r.needs_review && <span className="chip mr-1 bg-honey-50 text-honey-700" title="Claude לא היה בטוח בפרטים. פתחו את החשבונית, בדקו ושמרו">לבדיקה</span>}
                   </td>
+                  <td className="px-4 py-2.5">{r.supplier || '—'}</td>
                   <td className="px-4 py-2.5 text-charcoal-500">{r.subcategory || '—'}</td>
+                  <td className="px-4 py-2.5 text-charcoal-500">{r.payment_method || '—'}</td>
                   <td className="whitespace-nowrap px-4 py-2.5 font-medium"><Money value={r.kind === 'expense' ? -r.amount_agorot : r.amount_agorot} /></td>
                   <td className="whitespace-nowrap px-4 py-2.5 text-left">
                     {r.source === 'morning' ? (
                       r.pdf_url && <a className="btn-ghost p-1.5" href={r.pdf_url} target="_blank" rel="noopener noreferrer" title="פתיחת המסמך ב-Morning" aria-label="פתיחת המסמך ב-Morning"><ExternalLink className="h-4 w-4" /></a>
                     ) : (
                       <>
+                        {r.receipt_file && <a className="btn-ghost p-1.5" href={r.receipt_file} target="_blank" rel="noopener noreferrer" title={`החשבונית${r.invoice_number ? ` ${r.invoice_number}` : ''}`} aria-label="פתיחת החשבונית"><ImageIcon className="h-4 w-4" /></a>}
                         <button className="btn-ghost p-1.5" onClick={() => setEditing(r)} aria-label="עריכה"><Pencil className="h-4 w-4" /></button>
                         <button className="btn-ghost p-1.5" onClick={() => remove(r)} aria-label="מחיקה"><Trash2 className="h-4 w-4" /></button>
                       </>
@@ -292,6 +302,89 @@ function Breakdown({ items }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+// Invoices sent on WhatsApp (backend/services/whatsappExpenses.js): the connection, and the files
+// that did not become an expense, with the picture, the reason, and "read again" / "dismiss".
+const INTAKE_LABEL = {
+  failed: 'לא נקרא', not_invoice: 'לא זוהה כחשבונית', pending: 'בקריאה', added: 'נוסף', review: 'נוסף, לבדיקה', duplicate: 'כבר רשום',
+};
+
+function WhatsappInbox({ onChanged }) {
+  const [st, setSt] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+
+  const refresh = useCallback(() => api.get('/finance/whatsapp').then(setSt).catch(() => {}), []);
+  useEffect(() => {
+    refresh();
+    const t = setInterval(refresh, 30_000);
+    return () => clearInterval(t);
+  }, [refresh]);
+
+  if (!st) return null;
+  if (!st.configured) {
+    return (
+      <Card title="חשבוניות מווטסאפ">
+        <p className="text-sm text-charcoal-500">
+          כבוי. כדי שכל חשבונית שאתם שולחים בווטסאפ תיכנס לכאן אוטומטית, ממלאים ב-backend/.env את פרטי GREEN-API ואת המספר שאליו שולחים את החשבוניות (EXPENSES_WHATSAPP_PHONE), ומפעילים מחדש.
+        </p>
+      </Card>
+    );
+  }
+
+  const act = async (id, fn) => {
+    setBusy(id); setError(null);
+    try { await fn(); await refresh(); await onChanged(); } catch (e) { setError(e.message); } finally { setBusy(null); }
+  };
+  const added = (st.counts.added ?? 0) + (st.counts.review ?? 0);
+  const ok = st.account === 'authorized' && !st.lastError;
+
+  return (
+    <Card
+      title="חשבוניות מווטסאפ"
+      action={(
+        <span className={`chip ${ok ? 'bg-sage-50 text-sage-700' : 'bg-honey-50 text-honey-700'}`}>
+          <MessageCircle className="h-3.5 w-3.5" /> {ok ? `מאזין להודעות אל ${st.phone}` : 'לא מחובר'}
+        </span>
+      )}
+    >
+      <div className="space-y-3 text-sm">
+        {[...st.warnings, ...(st.lastError ? [`שגיאת חיבור: ${st.lastError}`] : [])].map((w) => <Notice key={w}>{w}</Notice>)}
+        <ErrorNote error={error} />
+        <p className="text-charcoal-500">
+          {added ? `${added} חשבוניות נוספו מווטסאפ עד עכשיו.` : 'עוד לא התקבלו חשבוניות.'} כל תמונה או PDF שנשלחים מהטלפון אל {st.phone} נקראים ונרשמים כהוצאה.
+        </p>
+        {st.attention.length > 0 && (
+          <ul className="divide-y divide-charcoal-100 rounded-xl border border-charcoal-100">
+            {st.attention.map((it) => (
+              <li key={it.id} className="flex flex-wrap items-center gap-3 px-3 py-2">
+                {it.file && /\.(jpg|png|webp)$/.test(it.file)
+                  ? <a href={it.file} target="_blank" rel="noopener noreferrer"><img src={it.file} alt="החשבונית" className="h-12 w-12 rounded-lg object-cover" /></a>
+                  : it.file && <a className="btn-ghost p-1.5" href={it.file} target="_blank" rel="noopener noreferrer" aria-label="פתיחת הקובץ"><Receipt className="h-5 w-5" /></a>}
+                <div className="min-w-0 flex-1">
+                  <div className="font-medium">{INTAKE_LABEL[it.status] ?? it.status} · {fmtDay(it.received_at.slice(0, 10))}</div>
+                  <div className="truncate text-xs text-charcoal-500">{it.error || it.caption || ''}</div>
+                </div>
+                {it.status !== 'pending' && (
+                  <div className="flex gap-1">
+                    {it.file && (
+                      <button className="btn-secondary px-2.5 py-1 text-xs" disabled={busy === it.id} onClick={() => act(it.id, () => api.post(`/finance/whatsapp/intake/${it.id}/retry`))}>
+                        {busy === it.id ? <Spinner /> : <RotateCw className="h-3.5 w-3.5" />} לקרוא שוב
+                      </button>
+                    )}
+                    <button className="btn-ghost p-1.5" title="להסיר מהרשימה (למשל אחרי הזנה ידנית)" aria-label="הסרה מהרשימה" disabled={busy === it.id} onClick={() => act(it.id, () => api.del(`/finance/whatsapp/intake/${it.id}`))}>
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Card>
   );
 }
 
@@ -344,9 +437,12 @@ function ExpenseTypeField({ value, onChange }) {
 }
 
 function TransactionForm({ row, onSaved }) {
-  const blank = { kind: 'income', date: toDateInput(new Date()), category: '', subcategory: '', amount: '' };
+  const blank = { kind: 'income', date: toDateInput(new Date()), category: '', subcategory: '', supplier: '', payment_method: '', invoice_number: '', amount: '' };
   const [form, setForm] = useState(row
-    ? { kind: row.kind, date: row.date, category: row.category, subcategory: row.subcategory, amount: amountToInput(row.amount_agorot) }
+    ? {
+      kind: row.kind, date: row.date, category: row.category, subcategory: row.subcategory, amount: amountToInput(row.amount_agorot),
+      supplier: row.supplier ?? '', payment_method: row.payment_method ?? '', invoice_number: row.invoice_number ?? '',
+    }
     : blank);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
@@ -359,7 +455,10 @@ function TransactionForm({ row, onSaved }) {
     const amount = parseAmount(form.amount);
     if (amount === null) { setError('יש להזין סכום גדול מאפס, למשל 1250 או 1250.50'); return; }
     setBusy(true); setError(null);
-    const body = { kind: form.kind, date: form.date, category: form.category, subcategory: form.subcategory, amount_agorot: amount };
+    const body = {
+      kind: form.kind, date: form.date, category: form.category, subcategory: form.subcategory, amount_agorot: amount,
+      supplier: form.supplier, payment_method: form.payment_method, invoice_number: form.invoice_number,
+    };
     try {
       if (row) await api.put(`/finance/transactions/${row.id}`, body);
       else await api.post('/finance/transactions', body);
@@ -372,7 +471,7 @@ function TransactionForm({ row, onSaved }) {
     <form onSubmit={submit} className="space-y-3">
       <div className="flex w-fit rounded-xl border border-charcoal-200 bg-surface p-0.5 text-sm">
         {Object.entries(KIND_LABEL).map(([id, label]) => (
-          <button key={id} type="button" onClick={() => setForm({ ...form, kind: id, category: '', subcategory: '' })} className={`rounded-lg px-4 py-1.5 ${form.kind === id ? 'bg-sage-600 text-white' : 'text-charcoal-600'}`}>{label}</button>
+          <button key={id} type="button" onClick={() => setForm({ ...form, kind: id, category: '', subcategory: '', supplier: '', payment_method: '', invoice_number: '' })} className={`rounded-lg px-4 py-1.5 ${form.kind === id ? 'bg-sage-600 text-white' : 'text-charcoal-600'}`}>{label}</button>
         ))}
       </div>
       <div className={`grid gap-3 sm:grid-cols-2 ${isExpense ? 'lg:grid-cols-4' : 'lg:grid-cols-3'}`}>
@@ -394,10 +493,27 @@ function TransactionForm({ row, onSaved }) {
           )}
         </div>
         {isExpense && (
-          <div>
-            <label className="label">סיווג (לא חובה)</label>
-            <input maxLength={60} className="input" placeholder="למשל: ספק, פרויקט" value={form.subcategory} onChange={set('subcategory')} />
-          </div>
+          <>
+            <div>
+              <label className="label">ספק (לא חובה)</label>
+              <input maxLength={60} className="input" placeholder="שם הספק" value={form.supplier} onChange={set('supplier')} />
+            </div>
+            <div>
+              <label className="label">סיווג (לא חובה)</label>
+              <input maxLength={60} list={`${listId}-class`} className="input" placeholder="למשל: הוצאה שוטפת" value={form.subcategory} onChange={set('subcategory')} />
+              <datalist id={`${listId}-class`}>
+                {EXPENSE_CLASSES.map((t) => <option key={t} value={t} />)}
+              </datalist>
+            </div>
+            <div>
+              <label className="label">אמצעי תשלום (לא חובה)</label>
+              <input maxLength={60} className="input" placeholder="למשל: ויזה 4417, העברה" value={form.payment_method} onChange={set('payment_method')} />
+            </div>
+            <div>
+              <label className="label">מספר חשבונית (לא חובה)</label>
+              <input maxLength={60} dir="ltr" className="input text-right" value={form.invoice_number} onChange={set('invoice_number')} />
+            </div>
+          </>
         )}
         <div>
           <label className="label">{isExpense ? 'הוצאה (₪)' : 'הכנסה (₪)'}</label>

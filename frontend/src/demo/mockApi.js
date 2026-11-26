@@ -250,17 +250,18 @@ const statusRank = { in_progress: 0, todo: 1, done: 2 };
 
 // ---------- routes ----------
 
-function parseTransaction({ kind, date, category, subcategory = '', amount_agorot: amount }) {
+function parseTransaction({ kind, date, category, subcategory = '', amount_agorot: amount, ...rest }) {
   if (!['income', 'expense'].includes(kind)) fail('יש לבחור הכנסה או הוצאה');
   const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date ?? '') ? new Date(`${date}T00:00:00Z`) : null;
   if (!parsed || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) fail('תאריך לא תקין');
   const cat = String(category ?? '').trim();
   const sub = kind === 'expense' ? String(subcategory ?? '').trim() : '';
   if (!cat) fail(kind === 'income' ? 'יש לבחור מוצר או סיווג' : 'יש לבחור סוג הוצאה');
-  if (cat.length > 60 || sub.length > 60) fail('עד 60 תווים בכל שדה');
+  const extra = Object.fromEntries(['supplier', 'payment_method', 'invoice_number'].map((f) => [f, kind === 'expense' ? String(rest[f] ?? '').trim() : '']));
+  if ([cat, sub, ...Object.values(extra)].some((v) => v.length > 60)) fail('עד 60 תווים בכל שדה');
   if (!Number.isSafeInteger(amount) || amount <= 0) fail('הסכום חייב להיות גדול מאפס');
   if (amount > 100_000_000_000) fail('הסכום גדול מדי, בדקו שאין טעות הקלדה');
-  return { kind, date, category: cat, subcategory: sub, amount_agorot: amount };
+  return { kind, date, category: cat, subcategory: sub, amount_agorot: amount, ...extra, needs_review: false };
 }
 
 const SYNC_SKIPPED ={ skipped: true, reason: 'גרסת הדגמה בדפדפן – אין חיבור ל-Meta', metrics: 0, newComments: 0 };
@@ -391,6 +392,7 @@ const routes = [
     if (!db.financeTypes.some((t) => t.kind === body.kind && t.name === name)) db.financeTypes.push({ kind: body.kind, name });
     return { name, types: db.financeTypes.filter((t) => t.kind === body.kind).map((t) => t.name) };
   }],
+  ['GET', /^\/finance\/whatsapp$/, () => ({ configured: false, warnings: [], attention: [], recent: [], counts: {} })],
   ['DELETE', /^\/finance\/demo$/, (db) => {
     db.transactions = db.transactions.filter((t) => !t.is_demo);
     return { ok: true };

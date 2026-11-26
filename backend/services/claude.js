@@ -63,11 +63,12 @@ const REPLY_SCHEMA = {
 
 // One structured JSON call. Server-side refusal fallbacks are enabled; if the
 // account/SDK rejects that beta, retry once as a plain request.
-async function structured({ prompt, schema, effort = 'medium', maxTokens = 8000 }) {
+// prompt is text, or an array of content blocks (an image or PDF with text).
+async function structured({ prompt, schema, effort = 'medium', maxTokens = 8000, system = BRAND_SYSTEM }) {
   const base = {
     model: model(),
     max_tokens: maxTokens,
-    system: BRAND_SYSTEM,
+    system,
     messages: [{ role: 'user', content: prompt }],
     output_config: { effort, format: { type: 'json_schema', schema } },
   };
@@ -174,6 +175,53 @@ ${posts.map((p, i) => `${i + 1}. "${p.text.slice(0, 600)}" · ${p.likes} ליי�
 - איך לפנות: הצעה קונקרטית, וציין אם כדאי לבדוק קודם שהחשבון פעיל (פוסט ישן).
 - לכל פוסט: תקציר קצר וסוג תוכן.`;
   return structured({ prompt, schema: LEAD_SCHEMA, effort: 'low', maxTokens: 4000 });
+}
+
+// ---------- expense invoices (sent on WhatsApp) ----------
+
+export const EXPENSE_TYPES = ['חשמל', 'מים', 'מערכות טכנולוגיות', 'מנויים', 'חומרי גלם', 'שליחויות', 'אריזות', 'שכירות', 'שיווק ופרסום', 'שכר', 'אחר'];
+export const EXPENSE_CLASSES = ['הוצאה שוטפת', 'ציוד / רכוש קבוע', 'הוצאה חד-פעמית'];
+
+const EXPENSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    is_invoice: { type: 'boolean', description: 'האם זו חשבונית, קבלה או אישור תשלום על הוצאה' },
+    supplier: { type: 'string', description: 'שם העסק שהנפיק את המסמך, כפי שמופיע בו (בלי ח.פ.)' },
+    date: { type: 'string', description: 'תאריך המסמך, YYYY-MM-DD. ריק אם לא קריא' },
+    expense_type: { type: 'string', enum: EXPENSE_TYPES },
+    classification: { type: 'string', enum: EXPENSE_CLASSES },
+    total: { type: 'number', description: 'הסכום הסופי לתשלום בש"ח כולל מע"מ. 0 אם לא קריא' },
+    payment_method: { type: 'string', description: 'אמצעי התשלום אם מופיע במסמך, אחרת ריק' },
+    invoice_number: { type: 'string', description: 'מספר החשבונית או הקבלה אם מופיע, אחרת ריק' },
+    confidence: { type: 'string', enum: ['high', 'medium', 'low'], description: 'ביטחון בסכום ובתאריך' },
+    note: { type: 'string', description: 'משפט קצר אם משהו לא ברור (למשל: הסכום חתוך בצילום). אחרת ריק' },
+  },
+  required: ['is_invoice', 'supplier', 'date', 'expense_type', 'classification', 'total', 'payment_method', 'invoice_number', 'confidence', 'note'],
+  additionalProperties: false,
+};
+
+const expenseSystem = () => `אתה מנהל החשבונות של "בריא", עסק קטן בקיסריה שמייצר ציר עצמות, ציר עוף, גהי וטאלו.
+תקבל חשבונית, קבלה, פתק קופה או צילום מסך של אישור תשלום, לרוב כתמונה שצולמה בטלפון (לפעמים עקומה, מקומטת, בתאורה חלשה או בכתב יד), ותחלץ ממנה את פרטי ההוצאה.
+- סכום: הסכום הסופי ששולם, כולל מע"מ ("סה"כ לתשלום"), לא סכום לפני מע"מ ולא שורה בודדת.
+- תאריך: תאריך המסמך. תאריכים בישראל כתובים יום/חודש/שנה. אם השנה חסרה, השנה היא ${new Date().getFullYear()}. היום ${new Date().toISOString().slice(0, 10)}, ותאריך עתידי הוא כנראה טעות קריאה.
+- סוג הוצאה: עצמות, עוף, בקר, שומן, חמאה, ירקות, תבלינים, מלח = "חומרי גלם". צנצנות, מכסים, מדבקות, קרטונים, שקיות = "אריזות". שליחים וחברות משלוחים = "שליחויות". תוכנות ואתרים = "מערכות טכנולוגיות", ואם זה חיוב חודשי קבוע = "מנויים". פרסום ממומן, דפוס ועיצוב = "שיווק ופרסום". אם שום סוג לא מתאים: "אחר".
+- סיווג: "ציוד / רכוש קבוע" לציוד שמשמש שנים (סירים, מקרר, מכשיר ואקום). "הוצאה חד-פעמית" להוצאה שלא חוזרת. כל השאר "הוצאה שוטפת".
+- אמצעי תשלום: רק אם כתוב במסמך (למשל "ויזה 4417", "העברה בנקאית", "מזומן", "ביט"). אל תנחש. אם יש הערה מהשולח, היא עדיפה.
+- אם הסכום או התאריך לא קריאים או לא בטוחים: confidence = "low" והסבר ב-note.
+- אם זה לא מסמך על הוצאה (תמונה של מוצר, צילום מסך אחר): is_invoice = false.`;
+
+/**
+ * Reads one invoice. file: { base64, mediaType } (image/jpeg, image/png, image/webp or application/pdf).
+ * caption: what the owner wrote with the file, used as a hint.
+ */
+export async function extractExpense({ base64, mediaType, caption = '' }) {
+  if (!claudeConfigured()) throw new Error('חסר מפתח Claude (ANTHROPIC_API_KEY) ב-backend/.env');
+  const source = { type: 'base64', media_type: mediaType, data: base64 };
+  const prompt = [
+    mediaType === 'application/pdf' ? { type: 'document', source } : { type: 'image', source },
+    { type: 'text', text: caption ? `הערה שכתבתי עם הקובץ: "${caption}"\nחלץ את פרטי ההוצאה.` : 'חלץ את פרטי ההוצאה.' },
+  ];
+  return structured({ prompt, schema: EXPENSE_SCHEMA, effort: 'low', maxTokens: 2000, system: expenseSystem() });
 }
 
 // ---------- demo content (used when no API key is configured) ----------
