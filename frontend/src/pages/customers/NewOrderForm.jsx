@@ -263,7 +263,8 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
     setBusy('collect'); setError(null);
     try {
       const r = await api.post('/accounting/orders/payment-request', { connectionId, orderKey, order: buildOrder(), method: collect.method, sendEmail: collect.sendEmail });
-      setResult({ ...r.order, payment: r.payment });
+      // Kept apart from the order's own "payment" (method and app), which every order has.
+      setResult({ ...r.order, paymentRequest: r.payment });
     } catch (e) { handleSubmitError(e); } finally { setBusy(null); }
   };
 
@@ -308,10 +309,10 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
     <Modal open={open} onClose={close} title="הזמנה חדשה וקבלה" wide>
       {result ? (
         <div className="space-y-4">
-          {result.payment && (
-            <PaymentRequestStatus payment={result.payment} phone={customerPhone} onChanged={(p) => { setResult((r) => ({ ...r, payment: p })); if (p.status === 'paid') onIssued?.(p); }} />
+          {result.paymentRequest && (
+            <PaymentRequestStatus payment={result.paymentRequest} phone={customerPhone} onChanged={(p) => { setResult((r) => ({ ...r, paymentRequest: p })); if (p.status === 'paid') onIssued?.(p); }} />
           )}
-          {result.payment?.status === 'failed' && <button className="btn-secondary px-3 py-1.5" onClick={() => setResult(null)}>חזרה לטופס</button>}
+          {result.paymentRequest?.status === 'failed' && <button className="btn-secondary px-3 py-1.5" onClick={() => setResult(null)}>חזרה לטופס</button>}
           {result.status === 'issued' && (
             <div className="rounded-xl border border-sage-200 bg-sage-50 p-4">
               <div className="flex items-center gap-2 font-semibold text-sage-800"><CheckCircle2 className="h-5 w-5" /> הקבלה הופקה ב-Morning</div>
@@ -326,7 +327,7 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
               <button className="btn-secondary mt-3 px-3 py-1.5" onClick={reconcile} disabled={!!busy}>{busy === 'reconcile' ? <Spinner /> : <RotateCcw className="h-4 w-4" />} בדיקה ב-Morning</button>
             </div>
           )}
-          {result.status === 'failed' && !result.payment && (
+          {result.status === 'failed' && !result.paymentRequest && (
             <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm">
               <div className="flex items-center gap-2 font-semibold text-red-800"><AlertTriangle className="h-5 w-5" /> הקבלה לא הופקה</div>
               <p className="mt-1">{result.error}</p>
