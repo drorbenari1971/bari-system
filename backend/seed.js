@@ -94,9 +94,16 @@ const DEMO_MONTH_FACTORS = [0.82, 0.9, 1, 0.94, 1.12, 1.06]; // oldest to newest
 
 // Six months of sample income and expenses. Runs while the other demo data is still present,
 // so it also reaches databases created before this module existed, and stays gone once cleared.
+// Seeded once only: after "מחק נתוני דוגמה" the table is empty again, and without this mark the
+// sample rows came back on every restart.
+const FINANCE_DEMO_KEY = 'finance_demo_seeded';
+const markFinanceDemo = () => db.prepare('INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)').run(FINANCE_DEMO_KEY, new Date().toISOString());
+
 export function seedFinanceDemoIfEmpty() {
   const count = (sql) => db.prepare(sql).get().n;
-  if (count('SELECT COUNT(*) AS n FROM transactions') > 0 || count('SELECT COUNT(*) AS n FROM posts WHERE is_demo = 1') === 0) return false;
+  if (db.prepare('SELECT 1 FROM app_state WHERE key = ?').get(FINANCE_DEMO_KEY)) return false;
+  if (count('SELECT COUNT(*) AS n FROM transactions') > 0) { markFinanceDemo(); return false; }
+  if (count('SELECT COUNT(*) AS n FROM posts WHERE is_demo = 1') === 0) return false;
 
   const insert = db.prepare('INSERT INTO transactions (kind, date, category, subcategory, amount_agorot, is_demo) VALUES (?, ?, ?, ?, ?, 1)');
   const now = new Date();
@@ -111,6 +118,7 @@ export function seedFinanceDemoIfEmpty() {
     for (const [category, base, day] of DEMO_INCOME) add('income', category, '', base, day);
     for (const [category, subcategory, base, day] of DEMO_EXPENSES) add('expense', category, subcategory, base, day);
   });
+  markFinanceDemo();
   return true;
 }
 

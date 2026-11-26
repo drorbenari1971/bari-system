@@ -89,19 +89,61 @@ async function structured({ prompt, schema, effort = 'medium', maxTokens = 8000,
   return JSON.parse(text);
 }
 
-export async function generatePostCopy({ product, tone, notes }) {
+/**
+ * imageStyle 'graphic': the image is a branded graphic Claude designs (see designGraphic), so
+ * image_prompt is a short Hebrew design brief. 'photo': an English prompt for a photo generator.
+ */
+export async function generatePostCopy({ product, tone, notes, imageStyle = 'photo' }) {
   const p = PRODUCTS[product];
   const t = TONES[tone];
   if (!p || !t) throw new Error('מוצר או טון לא חוקיים');
 
   if (!claudeConfigured()) return { ...demoPost(product, tone), demo: true };
 
+  const imageGuide = imageStyle === 'graphic'
+    ? `ה-image_prompt (בעברית, למרות ההגדרה בסכמה) הוא הנחיה קצרה לעיצוב גרפי של הפוסט: איזה סוג גרפיקה מתאים (מבצע, טיפים, ציטוט או כותרת), מה המסר המרכזי שיופיע בה, ומחיר או הנחה אם יש. בלי צילום.`
+    : `ה-image_prompt באנגלית צריך לתאר צילום אוכל פרימיום של ${p.en}, אור טבעי רך, פלטת ירוקים-מרווה ולבן, רקע מטבח נקי, בלי טקסט בתמונה.`;
   const prompt = `כתוב פוסט אחד לפייסבוק ולאינסטגרם.
 מוצר: ${p.he}
 טון: ${t.he} – ${t.guide}
 ${notes ? `דגשים מהצוות: ${notes}` : ''}
-ה-image_prompt באנגלית צריך לתאר צילום אוכל פרימיום של ${p.en}, אור טבעי רך, פלטת ירוקים-מרווה ולבן, רקע מטבח נקי, בלי טקסט בתמונה.`;
+${imageGuide}`;
   return { ...(await structured({ prompt, schema: POST_SCHEMA })), demo: false };
+}
+
+const GRAPHIC_SCHEMA = {
+  type: 'object',
+  properties: {
+    layout: { type: 'string', enum: ['headline', 'tips', 'quote', 'offer'], description: 'headline: כותרת ומשפט. tips: כותרת ו-2–4 טיפים ממוספרים. quote: משפט השראה. offer: מבצע עם מחיר או הנחה בעיגול' },
+    palette: { type: 'string', enum: ['sage', 'cream', 'honey', 'forest'], description: 'sage: ירוק מרווה בהיר. cream: שמנת וזהב. honey: דבש חם (טוב למבצעים). forest: ירוק כהה ויוקרתי' },
+    eyebrow: { type: 'string', description: 'תווית קצרה מעל הכותרת, עד 3 מילים (למשל "טיפ של בריא", "מבצע סוף שבוע"), או ריק' },
+    headline: { type: 'string', description: 'הכותרת שעל התמונה, עד 8 מילים' },
+    subline: { type: 'string', description: 'משפט משנה קצר, עד 14 מילים, או ריק' },
+    items: { type: 'array', items: { type: 'string' }, description: 'רק ל-tips: 2–4 טיפים קצרים, עד 7 מילים כל אחד. אחרת רשימה ריקה' },
+    badge: { type: 'string', description: 'רק ל-offer: המחיר או ההנחה, קצר מאוד (למשל "₪99", "20%"). אחרת ריק' },
+    cta: { type: 'string', description: 'קריאה לפעולה קצרה, עד 4 מילים, או ריק' },
+    showJar: { type: 'boolean', description: 'האם לצייר צנצנת של בריא (מתאים לכותרת ולמבצע, לא לטיפים)' },
+  },
+  required: ['layout', 'palette', 'eyebrow', 'headline', 'subline', 'items', 'badge', 'cta', 'showJar'],
+  additionalProperties: false,
+};
+
+/**
+ * A branded graphic for a post: layout, palette and the short texts on the image. Drawn by
+ * services/graphicDesign.js. Without ANTHROPIC_API_KEY returns null.
+ * @param {{ post: { product?: string, headline?: string, body?: string, cta?: string }, brief?: string }} args
+ */
+export async function designGraphic({ post, brief = '' }) {
+  if (!claudeConfigured()) return null;
+  const product = PRODUCTS[post.product]?.he ?? '';
+  const prompt = `עצב גרפיקה לפוסט ברשתות של "בריא". הגרפיקה היא טקסט קצר על רקע ממותג, בלי צילום.
+הטקסט על התמונה חייב להיות קצר מאוד: הקוראים רואים אותו שנייה אחת בגלילה. אל תעתיק את גוף הפוסט; זקק ממנו מסר אחד.
+אל תמציא מחירים או הנחות שלא מופיעים בפוסט או בהנחיה.
+${product ? `מוצר: ${product}\n` : ''}כותרת הפוסט: ${post.headline ?? ''}
+גוף הפוסט: ${post.body ?? ''}
+קריאה לפעולה: ${post.cta ?? ''}
+${brief ? `הנחיה לעיצוב: ${brief}` : ''}`;
+  return structured({ prompt, schema: GRAPHIC_SCHEMA, effort: 'low', maxTokens: 2000 });
 }
 
 export async function generateInsights(metricsRows) {
@@ -182,13 +224,13 @@ ${posts.map((p, i) => `${i + 1}. "${p.text.slice(0, 600)}" · ${p.likes} ליי�
 export const EXPENSE_TYPES = ['חשמל', 'מים', 'מערכות טכנולוגיות', 'מנויים', 'חומרי גלם', 'שליחויות', 'אריזות', 'שכירות', 'שיווק ופרסום', 'שכר', 'אחר'];
 export const EXPENSE_CLASSES = ['הוצאה שוטפת', 'ציוד / רכוש קבוע', 'הוצאה חד-פעמית'];
 
-const EXPENSE_SCHEMA = {
+const expenseSchema = (types) => ({
   type: 'object',
   properties: {
     is_invoice: { type: 'boolean', description: 'האם זו חשבונית, קבלה או אישור תשלום על הוצאה' },
     supplier: { type: 'string', description: 'שם העסק שהנפיק את המסמך, כפי שמופיע בו (בלי ח.פ.)' },
     date: { type: 'string', description: 'תאריך המסמך, YYYY-MM-DD. ריק אם לא קריא' },
-    expense_type: { type: 'string', enum: EXPENSE_TYPES },
+    expense_type: { type: 'string', enum: types },
     classification: { type: 'string', enum: EXPENSE_CLASSES },
     total: { type: 'number', description: 'הסכום הסופי לתשלום בש"ח כולל מע"מ. 0 אם לא קריא' },
     payment_method: { type: 'string', description: 'אמצעי התשלום אם מופיע במסמך, אחרת ריק' },
@@ -198,7 +240,7 @@ const EXPENSE_SCHEMA = {
   },
   required: ['is_invoice', 'supplier', 'date', 'expense_type', 'classification', 'total', 'payment_method', 'invoice_number', 'confidence', 'note'],
   additionalProperties: false,
-};
+});
 
 const expenseSystem = () => `אתה מנהל החשבונות של "בריא", עסק קטן בקיסריה שמייצר ציר עצמות, ציר עוף, גהי וטאלו.
 תקבל חשבונית, קבלה, פתק קופה או צילום מסך של אישור תשלום, לרוב כתמונה שצולמה בטלפון (לפעמים עקומה, מקומטת, בתאורה חלשה או בכתב יד), ותחלץ ממנה את פרטי ההוצאה.
@@ -214,14 +256,22 @@ const expenseSystem = () => `אתה מנהל החשבונות של "בריא", �
  * Reads one invoice. file: { base64, mediaType } (image/jpeg, image/png, image/webp or application/pdf).
  * caption: what the owner wrote with the file, used as a hint.
  */
-export async function extractExpense({ base64, mediaType, caption = '' }) {
+export async function extractExpense({ base64, mediaType, caption = '', types = EXPENSE_TYPES, known = [] }) {
   if (!claudeConfigured()) throw new Error('חסר מפתח Claude (ANTHROPIC_API_KEY) ב-backend/.env');
   const source = { type: 'base64', media_type: mediaType, data: base64 };
   const prompt = [
     mediaType === 'application/pdf' ? { type: 'document', source } : { type: 'image', source },
     { type: 'text', text: caption ? `הערה שכתבתי עם הקובץ: "${caption}"\nחלץ את פרטי ההוצאה.` : 'חלץ את פרטי ההוצאה.' },
   ];
-  return structured({ prompt, schema: EXPENSE_SCHEMA, effort: 'low', maxTokens: 2000, system: expenseSystem() });
+  // The owner's own types and corrections come first: a supplier already recorded keeps its type.
+  const allTypes = [...new Set([...types, 'אחר'])];
+  const memory = known.length
+    ? `\n\nכך סווגו ספקים קודמים (לפי התיקונים של בעל העסק). ספק שמופיע כאן מקבל את אותו סוג ואותו סיווג:\n${known.map((k) => `- ${k.supplier}: ${k.category} · ${k.subcategory || 'הוצאה שוטפת'}`).join('\n')}`
+    : '';
+  return structured({
+    prompt, schema: expenseSchema(allTypes), effort: 'low', maxTokens: 2000,
+    system: `${expenseSystem()}\n- סוגי ההוצאה האפשריים: ${allTypes.join(', ')}.${memory}`,
+  });
 }
 
 // ---------- demo content (used when no API key is configured) ----------

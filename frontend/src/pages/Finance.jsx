@@ -220,6 +220,8 @@ export default function Finance() {
         <TransactionForm key="new" onSaved={load} />
       </Card>
 
+      <SharesCard onChanged={load} />
+
       <Card
         bodyClass="overflow-x-auto"
         title="רשומות"
@@ -240,19 +242,23 @@ export default function Finance() {
             </thead>
             <tbody className="divide-y divide-charcoal-100">
               {shown.slice(0, visible).map((r) => (
-                <tr key={r.id} className="hover:bg-sage-50/40">
+                <tr key={r.id} className={r.share ? 'bg-sky-500/10 hover:bg-sky-500/15' : 'hover:bg-sage-50/40'}>
                   <td className="whitespace-nowrap px-4 py-2.5 text-charcoal-500">{fmtDay(r.date)}</td>
                   <td className="px-4 py-2.5">{KIND_LABEL[r.kind]}</td>
                   <td className="px-4 py-2.5 font-medium">
                     {r.category} {r.is_demo && <DemoBadge />}
                     {r.source === 'morning' && <span className="chip mr-1 bg-sky-50 text-sky-700" title="נקרא מהקבלות ב-Morning. משנים אותו ב-Morning">מ-Morning</span>}
                     {r.source === 'whatsapp' && <span className="chip mr-1 bg-sage-50 text-sage-700" title="נקרא מחשבונית שנשלחה בווטסאפ">מווטסאפ</span>}
-                    {r.needs_review && <span className="chip mr-1 bg-honey-50 text-honey-700" title="Claude לא היה בטוח בפרטים. פתחו את החשבונית, בדקו ושמרו">לבדיקה</span>}
+                    {r.share && <span className="chip mr-1 bg-sky-500/15 text-sky-700 dark:text-sky-300" title="הוצאה משותפת עם הבית: נרשם רק החלק העסקי">משותפת {r.share}</span>}
+                    {r.needs_review && <span className="chip mr-1 bg-honey/15 text-honey" title="Claude לא היה בטוח בפרטים. פתחו את החשבונית, בדקו ושמרו">לבדיקה</span>}
                   </td>
                   <td className="px-4 py-2.5">{r.supplier || '—'}</td>
                   <td className="px-4 py-2.5 text-charcoal-500">{r.subcategory || '—'}</td>
                   <td className="px-4 py-2.5 text-charcoal-500">{r.payment_method || '—'}</td>
-                  <td className="whitespace-nowrap px-4 py-2.5 font-medium"><Money value={r.kind === 'expense' ? -r.amount_agorot : r.amount_agorot} /></td>
+                  <td className={`whitespace-nowrap px-4 py-2.5 font-medium ${r.share ? 'text-sky-700 dark:text-sky-300' : ''}`}>
+                    <Money value={r.kind === 'expense' ? -r.amount_agorot : r.amount_agorot} />
+                    {r.share && <div className="text-xs font-normal text-sky-600 dark:text-sky-400" title="החלק העסקי מתוך סכום החשבונית">{r.share} מתוך <Money value={r.full_amount_agorot} /></div>}
+                  </td>
                   <td className="whitespace-nowrap px-4 py-2.5 text-left">
                     {r.source === 'morning' ? (
                       r.pdf_url && <a className="btn-ghost p-1.5" href={r.pdf_url} target="_blank" rel="noopener noreferrer" title="פתיחת המסמך ב-Morning" aria-label="פתיחת המסמך ב-Morning"><ExternalLink className="h-4 w-4" /></a>
@@ -315,13 +321,35 @@ function WhatsappInbox({ onChanged }) {
   const [st, setSt] = useState(null);
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
+  const [since, setSince] = useState(`${new Date().getFullYear()}-01-01`);
+  const [upload, setUpload] = useState(null); // { uploadId, files, senders, from, to }
+  const [sender, setSender] = useState('');
+
+  const sendExport = async (file) => {
+    if (!file) return;
+    setBusy('upload'); setError(null); setUpload(null);
+    try {
+      const res = await fetch('/api/finance/whatsapp/export', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `שגיאה (${res.status})`);
+      setUpload(data);
+      setSender(data.senders[0]?.name ?? '');
+    } catch (e) { setError(e.message); } finally { setBusy(null); }
+  };
 
   const refresh = useCallback(() => api.get('/finance/whatsapp').then(setSt).catch(() => {}), []);
+  const importing = !!st?.importJob?.running;
   useEffect(() => {
     refresh();
-    const t = setInterval(refresh, 30_000);
+    const t = setInterval(refresh, importing ? 4_000 : 30_000);
     return () => clearInterval(t);
-  }, [refresh]);
+  }, [refresh, importing]);
+  // Show the new expenses once an import finishes
+  const [wasImporting, setWasImporting] = useState(false);
+  useEffect(() => {
+    if (importing) setWasImporting(true);
+    else if (wasImporting) { setWasImporting(false); onChanged(); }
+  }, [importing, wasImporting, onChanged]);
 
   if (!st) return null;
   if (!st.configured) {
@@ -345,7 +373,7 @@ function WhatsappInbox({ onChanged }) {
     <Card
       title="חשבוניות מווטסאפ"
       action={(
-        <span className={`chip ${ok ? 'bg-sage-50 text-sage-700' : 'bg-honey-50 text-honey-700'}`}>
+        <span className={`chip ${ok ? 'bg-sage-50 text-sage-700' : 'bg-honey/15 text-honey'}`}>
           <MessageCircle className="h-3.5 w-3.5" /> {ok ? `מאזין להודעות אל ${st.phone}` : 'לא מחובר'}
         </span>
       )}
@@ -356,6 +384,39 @@ function WhatsappInbox({ onChanged }) {
         <p className="text-charcoal-500">
           {added ? `${added} חשבוניות נוספו מווטסאפ עד עכשיו.` : 'עוד לא התקבלו חשבוניות.'} כל תמונה או PDF שנשלחים מהטלפון אל {st.phone} נקראים ונרשמים כהוצאה.
         </p>
+        <div className="space-y-2 rounded-xl bg-sage-50/50 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-charcoal-600">חשבוניות ששלחתם לפני החיבור: ייצוא הצ'אט מהווטסאפ (ZIP עם מדיה)</span>
+            <label className={`btn-secondary cursor-pointer px-3 py-1 ${importing || busy === 'upload' ? 'pointer-events-none opacity-60' : ''}`}>
+              {busy === 'upload' ? <Spinner /> : <Plus className="h-3.5 w-3.5" />} העלאת קובץ ייצוא
+              <input type="file" accept=".zip,application/zip" className="hidden" onChange={(e) => { sendExport(e.target.files?.[0]); e.target.value = ''; }} />
+            </label>
+          </div>
+          {upload && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-charcoal-500">
+                בקובץ {upload.files} תמונות ו-PDF{upload.from ? `, מ-${fmtDay(upload.from)} עד ${fmtDay(upload.to)}` : ''}. לייבא את מה ששלח
+              </span>
+              <select className="input w-auto py-1" value={sender} onChange={(e) => setSender(e.target.value)} disabled={importing}>
+                {upload.senders.map((x) => <option key={x.name} value={x.name}>{x.name} ({x.files})</option>)}
+              </select>
+              <span className="text-xs text-charcoal-500">מתאריך</span>
+              <input type="date" className="input w-auto py-1" value={since} max={toDateInput(new Date())} onChange={(e) => setSince(e.target.value)} disabled={importing} />
+              <button className="btn-primary px-3 py-1" disabled={importing || busy === 'import'}
+                onClick={() => act('import', () => api.post('/finance/whatsapp/export/import', { uploadId: upload.uploadId, sender, since }))}>
+                {importing || busy === 'import' ? <Spinner /> : <RotateCw className="h-3.5 w-3.5" />} ייבוא
+              </button>
+            </div>
+          )}
+          {st.importJob && (
+            <div className="text-xs text-charcoal-500">
+              {st.importJob.running
+                ? `קורא ${st.importJob.done} מתוך ${st.importJob.found}… (אפשר לסגור את הדף, הייבוא ממשיך)`
+                : `ייבוא אחרון: ${st.importJob.found} קבצים. ${Object.entries(st.importJob.results).map(([k, n]) => `${n} ${k === 'ignored' ? 'כבר היו במערכת' : (INTAKE_LABEL[k] ?? k)}`).join(', ') || 'אין חדשים'}`}
+              {st.importJob.error && ` (שגיאה: ${st.importJob.error})`}
+            </div>
+          )}
+        </div>
         {st.attention.length > 0 && (
           <ul className="divide-y divide-charcoal-100 rounded-xl border border-charcoal-100">
             {st.attention.map((it) => (
@@ -383,6 +444,54 @@ function WhatsappInbox({ onChanged }) {
             ))}
           </ul>
         )}
+      </div>
+    </Card>
+  );
+}
+
+// Expenses shared with the home: the business part per expense type (e.g. מים 1/6). Changing it
+// recalculates the expenses of that type; the invoice total is always kept.
+function SharesCard({ onChanged }) {
+  const [shares, setShares] = useState([]);
+  const [types, setTypes] = useState([]);
+  const [form, setForm] = useState({ category: '', numerator: 1, denominator: 6 });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    api.get('/finance/shares').then(setShares).catch(() => {});
+    api.get('/finance/types?kind=expense').then(setTypes).catch(() => {});
+  }, []);
+
+  const save = async (body) => {
+    setBusy(true); setError(null);
+    try { const r = await api.put('/finance/shares', body); setShares(r.shares); await onChanged(); } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  const options = [...new Set([...EXPENSE_TYPES, ...types])].filter((t) => !shares.some((x) => x.category === t));
+
+  return (
+    <Card title="הוצאות משותפות עם הבית">
+      <div className="space-y-3 text-sm">
+        <p className="text-charcoal-500">בסוגים האלה נרשם רק החלק העסקי מכל חשבונית, וסכום החשבונית המלא נשמר לידו.</p>
+        <ErrorNote error={error} />
+        <div className="flex flex-wrap gap-2">
+          {shares.map((x) => (
+            <span key={x.category} className="chip bg-sage-50 text-sage-700">
+              {x.category}: {x.numerator}/{x.denominator}
+              <button className="mr-1" disabled={busy} aria-label={`הסרת החלק העסקי של ${x.category}`} onClick={() => save({ category: x.category, numerator: 0, denominator: 0 })}><X className="h-3 w-3" /></button>
+            </span>
+          ))}
+          {!shares.length && <span className="text-charcoal-400">אין עדיין</span>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <select className="input w-auto py-1" value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })}>
+            <option value="">סוג הוצאה</option>
+            {options.map((t) => <option key={t} value={t}>{t}</option>)}
+          </select>
+          <input type="number" min={1} className="input w-16 py-1" value={form.numerator} onChange={(e) => setForm({ ...form, numerator: Number(e.target.value) })} aria-label="מונה" />
+          <span>מתוך</span>
+          <input type="number" min={1} className="input w-16 py-1" value={form.denominator} onChange={(e) => setForm({ ...form, denominator: Number(e.target.value) })} aria-label="מכנה" />
+          <button className="btn-secondary px-3 py-1" disabled={busy || !form.category} onClick={() => save(form)}>{busy ? <Spinner /> : <Plus className="h-3.5 w-3.5" />} הוספה</button>
+        </div>
       </div>
     </Card>
   );
@@ -440,7 +549,8 @@ function TransactionForm({ row, onSaved }) {
   const blank = { kind: 'income', date: toDateInput(new Date()), category: '', subcategory: '', supplier: '', payment_method: '', invoice_number: '', amount: '' };
   const [form, setForm] = useState(row
     ? {
-      kind: row.kind, date: row.date, category: row.category, subcategory: row.subcategory, amount: amountToInput(row.amount_agorot),
+      kind: row.kind, date: row.date, category: row.category, subcategory: row.subcategory,
+      amount: amountToInput(row.full_amount_agorot > 0 ? row.full_amount_agorot : row.amount_agorot),
       supplier: row.supplier ?? '', payment_method: row.payment_method ?? '', invoice_number: row.invoice_number ?? '',
     }
     : blank);
@@ -449,6 +559,9 @@ function TransactionForm({ row, onSaved }) {
   const set = (field) => (e) => setForm({ ...form, [field]: e.target.value });
   const isExpense = form.kind === 'expense';
   const listId = `finance-types-${row?.id ?? 'new'}`;
+  const [shares, setShares] = useState([]);
+  useEffect(() => { api.get('/finance/shares').then(setShares).catch(() => {}); }, []);
+  const share = isExpense ? shares.find((x) => x.category === form.category) : null;
 
   const submit = async (e) => {
     e.preventDefault();
@@ -456,7 +569,7 @@ function TransactionForm({ row, onSaved }) {
     if (amount === null) { setError('יש להזין סכום גדול מאפס, למשל 1250 או 1250.50'); return; }
     setBusy(true); setError(null);
     const body = {
-      kind: form.kind, date: form.date, category: form.category, subcategory: form.subcategory, amount_agorot: amount,
+      kind: form.kind, date: form.date, category: form.category, subcategory: form.subcategory, amount_agorot: amount, full_amount_agorot: amount,
       supplier: form.supplier, payment_method: form.payment_method, invoice_number: form.invoice_number,
     };
     try {
@@ -516,7 +629,7 @@ function TransactionForm({ row, onSaved }) {
           </>
         )}
         <div>
-          <label className="label">{isExpense ? 'הוצאה (₪)' : 'הכנסה (₪)'}</label>
+          <label className="label">{isExpense ? (share ? `סכום החשבונית (₪), נרשם ${share.numerator}/${share.denominator}` : 'הוצאה (₪)') : 'הכנסה (₪)'}</label>
           <input required inputMode="decimal" dir="ltr" className="input text-right" placeholder="0" value={form.amount} onChange={set('amount')} />
         </div>
       </div>

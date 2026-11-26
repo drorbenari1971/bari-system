@@ -1,10 +1,11 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import { db } from '../db.js';
 import { providerIncome } from '../accounting/financeIncome.js';
 import {
-  parseTransaction, hydrateTransaction, getTransaction, insertTransaction, updateTransaction,
+  parseTransaction, hydrateTransaction, getTransaction, insertTransaction, updateTransaction, getShares, setShare,
 } from '../financeStore.js';
 import { whatsappStatus, retryIntake, dismissIntake } from '../services/whatsappExpenses.js';
+import { saveExport, importExport } from '../services/whatsappExport.js';
 
 const router = Router();
 const MAX_TEXT = 60;
@@ -64,6 +65,15 @@ router.post('/types', (req, res) => {
   res.json({ name, types: listTypes(kind) });
 });
 
+// Business part of expenses shared with the home (e.g. מים 1/6).
+router.get('/shares', (req, res) => res.json(getShares()));
+
+router.put('/shares', (req, res) => {
+  const r = setShare(req.body.category, Number(req.body.numerator), Number(req.body.denominator));
+  if (r.error) return res.status(400).json({ error: r.error });
+  res.json(r);
+});
+
 // Removes only the sample rows, so real entries are not mixed with them in the totals.
 router.delete('/demo', (req, res) => {
   db.prepare('DELETE FROM transactions WHERE is_demo = 1').run();
@@ -75,6 +85,18 @@ router.get('/whatsapp', (req, res) => res.json(whatsappStatus()));
 
 router.post('/whatsapp/intake/:id/retry', async (req, res, next) => {
   try { res.json(await retryIntake(Number(req.params.id))); } catch (e) { next(e); }
+});
+
+// Invoices sent before the connection, from a WhatsApp chat export (ZIP): upload, then import.
+router.post('/whatsapp/export', express.raw({ type: () => true, limit: '500mb' }), (req, res, next) => {
+  try { res.json(saveExport(req.body)); } catch (e) { next(e); }
+});
+
+router.post('/whatsapp/export/import', (req, res, next) => {
+  try {
+    const { uploadId, sender, since } = req.body;
+    res.json(importExport({ uploadId: String(uploadId ?? ''), sender: sender ? String(sender) : '', since: since ? String(since) : '' }));
+  } catch (e) { next(e); }
 });
 
 router.delete('/whatsapp/intake/:id', (req, res) => {

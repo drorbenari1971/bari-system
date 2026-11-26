@@ -177,6 +177,19 @@ addColumn('lead_posts', 'platform', "TEXT NOT NULL DEFAULT ''");
 for (const col of ['supplier', 'payment_method', 'invoice_number', 'receipt_file']) addColumn('transactions', col, "TEXT NOT NULL DEFAULT ''");
 addColumn('transactions', 'source', "TEXT NOT NULL DEFAULT 'manual'");   // manual | whatsapp
 addColumn('transactions', 'needs_review', 'INTEGER NOT NULL DEFAULT 0'); // read with low confidence: check it
+// Expenses shared with the home (water, electricity...): the invoice total is kept here, and
+// amount_agorot holds only the business part. 0 = not shared.
+addColumn('transactions', 'full_amount_agorot', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('transactions', 'share', "TEXT NOT NULL DEFAULT ''");         // e.g. '1/6'
+
+// Business part per expense type, e.g. מים 1/6: applies to new expenses of that type and to existing ones.
+db.exec(`
+CREATE TABLE IF NOT EXISTS expense_shares (
+  category    TEXT PRIMARY KEY,
+  numerator   INTEGER NOT NULL CHECK (numerator > 0),
+  denominator INTEGER NOT NULL CHECK (denominator >= numerator)
+);
+`);
 
 // Every invoice that arrived on WhatsApp, including the ones that were not added, so nothing is lost
 // and the same message is never added twice.

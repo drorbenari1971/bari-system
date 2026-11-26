@@ -6,7 +6,7 @@ import { db, hydratePost, MEDIA_DIR } from './db.js';
 import { seedDemoIfEmpty, seedFinanceDemoIfEmpty, clearDemoData } from './seed.js';
 import { startScheduler } from './scheduler.js';
 import { claudeConfigured } from './services/claude.js';
-import { imagesConfigured } from './services/images.js';
+import { imagesConfigured, imageProvider } from './services/images.js';
 import { metaConfigured, igConfigured } from './services/meta.js';
 import { cloudinaryConfigured } from './services/storage.js';
 import postsRouter from './routes/posts.js';
@@ -49,6 +49,7 @@ app.get('/api/status', (req, res) => {
   res.json({
     claude: claudeConfigured(),
     images: imagesConfigured(),
+    imageProvider: imageProvider(),
     facebook: metaConfigured(),
     instagram: igConfigured(),
     imageHosting: cloudinaryConfigured(),
@@ -115,7 +116,7 @@ app.use((err, req, res, _next) => {
 const PORT = Number(env('PORT', '4000'));
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`\n  Bari (בריא) is running:  http://localhost:${PORT}\n`);
-  console.log(`  Claude: ${claudeConfigured() ? 'connected' : 'demo'} | Images: ${imagesConfigured() ? 'connected' : 'demo'} | Facebook: ${metaConfigured() ? 'connected' : 'simulation'} | Instagram: ${igConfigured() ? 'connected' : 'simulation'}`);
+  console.log(`  Claude: ${claudeConfigured() ? 'connected' : 'demo'} | Images: ${imagesConfigured() ? `connected (${imageProvider()})` : 'demo'} | Facebook: ${metaConfigured() ? 'connected' : 'simulation'} | Instagram: ${igConfigured() ? 'connected' : 'simulation'}`);
   if (!fs.existsSync(DIST)) console.log('  (frontend not built yet - run setup.bat, or dev.bat for hot-reload on :5173)');
   startScheduler();
   startAccounting();

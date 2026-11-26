@@ -27,7 +27,8 @@ npm run deploy:pages
 | משתנה | שימוש |
 |---|---|
 | `ANTHROPIC_API_KEY` | Claude: כתיבת פוסטים בעברית, תובנות אופטימיזציה והצעות תגובה. ברירת המחדל היא המודל `claude-opus-5-5` (ניתן לשנות ב-`CLAUDE_MODEL`) |
-| `OPENAI_API_KEY`, `IMAGE_MODEL` | יצירת תמונות (`gpt-image-1` או `dall-e-3`). התמונות נחתכות לפיד 1:1 (1080×1080) ולסטורי 9:16 (1080×1920) |
+| `IMAGE_PROVIDER` | מי יוצר את תמונות הפוסטים: `claude` (ברירת המחדל כשאין מפתח OpenAI) או `openai`. עם `claude`, Claude מעצב גרפיקה ממותגת של "בריא": כותרת, טיפים, ציטוט או מבצע עם מחיר, בצבעי המותג ובלי צילום. המערכת מציירת אותה בשני הגדלים. לא צריך מפתח נוסף מעבר ל-`ANTHROPIC_API_KEY` |
+| `OPENAI_API_KEY`, `IMAGE_MODEL` | צילומים מ-OpenAI (`gpt-image-1` או `dall-e-3`), כש-`IMAGE_PROVIDER=openai`. התמונות נחתכות לפיד 1:1 (1080×1080) ולסטורי 9:16 (1080×1920) |
 | `META_PAGE_ID`, `META_PAGE_ACCESS_TOKEN` | פרסום לעמוד הפייסבוק, משיכת מדדים ותגובות ומענה לתגובות |
 | `META_IG_USER_ID` | חשבון האינסטגרם העסקי שמחובר לעמוד |
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | **נדרש לאינסטגרם**: אינסטגרם מוריד תמונות רק מכתובת ציבורית. בזמן הפרסום התמונות עולות ל-Cloudinary כ-JPEG, והמערכת עצמה לא נחשפת לאינטרנט. הערכים נמצאים בלוח הבקרה של Cloudinary |

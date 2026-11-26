@@ -87,11 +87,31 @@ const setIntake = (id, fields) => {
 const cut = (v) => String(v ?? '').trim().slice(0, MAX_TEXT);
 const today = () => new Date().toISOString().slice(0, 10);
 
+/**
+ * What the owner already taught: the expense types in use (built in, added in the form, used in
+ * entries) and, per supplier, the type and classification of its latest expense.
+ */
+export function expenseContext() {
+  const types = [...new Set([
+    ...BUILT_IN_TYPES,
+    ...db.prepare("SELECT name FROM finance_types WHERE kind = 'expense' ORDER BY id").all().map((r) => r.name),
+    ...db.prepare("SELECT DISTINCT category FROM transactions WHERE kind = 'expense'").all().map((r) => r.category),
+  ])];
+  const known = db.prepare(`
+    SELECT supplier, category, subcategory FROM transactions t
+    WHERE kind = 'expense' AND supplier != '' AND is_demo = 0
+      AND id = (SELECT id FROM transactions WHERE kind = 'expense' AND supplier = t.supplier ORDER BY updated_at DESC, id DESC LIMIT 1)
+    ORDER BY updated_at DESC LIMIT 60
+  `).all();
+  return { types, known };
+}
+const BUILT_IN_TYPES = ['חשמל', 'מים', 'מערכות טכנולוגיות', 'מנויים', 'חומרי גלם', 'שליחויות', 'אריזות', 'שכירות', 'שיווק ופרסום', 'שכר', 'אחר'];
+
 /** Claude reads the file; the result becomes an expense (or the reason it did not). */
 async function readInvoice(intakeId, buf, type, caption) {
   let file = { buf, type };
   if (type !== 'application/pdf') file = await deps.prepareImage(buf, type);
-  const x = await deps.extract({ base64: file.buf.toString('base64'), mediaType: file.type, caption });
+  const x = await deps.extract({ base64: file.buf.toString('base64'), mediaType: file.type, caption, ...expenseContext() });
   setIntake(intakeId, { extracted: x });
 
   if (!x.is_invoice) return setIntake(intakeId, { status: 'not_invoice', error: x.note || 'לא זוהה כחשבונית' });
@@ -120,10 +140,7 @@ async function readInvoice(intakeId, buf, type, caption) {
   setIntake(intakeId, { status: needsReview ? 'review' : 'added', transaction_id: row.id, error: needsReview ? (x.note || 'כדאי לבדוק את הפרטים') : '' });
 }
 
-async function downloadUrlFor(b) {
-  const url = b.messageData?.fileMessageData?.downloadUrl;
-  if (url) return url;
-  // Not always included for messages sent from the phone: ask for it.
+async function askDownloadUrl(b) {
   const r = await deps.fetch(apiUrl('downloadFile'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -132,6 +149,19 @@ async function downloadUrlFor(b) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok || !data.downloadUrl) throw new Error('GREEN-API לא החזיר קישור להורדת הקובץ');
   return data.downloadUrl;
+}
+
+/** The file of a message. The link is not always included (messages sent from the phone) and can
+ * expire (old messages), so a new one is requested from GREEN-API when needed. */
+async function downloadFile(b) {
+  const url = b.messageData?.fileMessageData?.downloadUrl;
+  if (url) {
+    const r = await deps.fetch(url).catch(() => null);
+    if (r?.ok) return Buffer.from(await r.arrayBuffer());
+  }
+  const r = await deps.fetch(await askDownloadUrl(b));
+  if (!r.ok) throw new Error(`הורדת הקובץ נכשלה (${r.status})`);
+  return Buffer.from(await r.arrayBuffer());
 }
 
 /**
@@ -148,21 +178,33 @@ export async function processNotification(n) {
   if (!b.idMessage) return 'ignored';
 
   const fd = md.fileMessageData ?? {};
-  const receivedAt = b.timestamp ? new Date(b.timestamp * 1000).toISOString() : nowIso();
+  return intakeFile({
+    key: b.idMessage,
+    receivedAt: b.timestamp ? new Date(b.timestamp * 1000).toISOString() : nowIso(),
+    mimeHint: fd.mimeType,
+    caption: fd.caption,
+    getBuffer: () => downloadFile(b),
+  });
+}
+
+/**
+ * Records one file and reads it as an invoice. key identifies the file for good (a WhatsApp message
+ * id, or a content hash for files from a chat export): a key already handled returns 'ignored'.
+ * Returns the intake status.
+ */
+export async function intakeFile({ key, receivedAt, mimeHint = '', caption = '', getBuffer }) {
   const res = db.prepare('INSERT OR IGNORE INTO expense_intake (message_id, received_at, mime_type, caption) VALUES (?, ?, ?, ?)')
-    .run(b.idMessage, receivedAt, String(fd.mimeType ?? ''), String(fd.caption ?? '').slice(0, 500));
+    .run(key, receivedAt, String(mimeHint ?? ''), String(caption ?? '').slice(0, 500));
   if (!res.changes) return 'ignored'; // already handled
   const intakeId = Number(res.lastInsertRowid);
 
   try {
-    const r = await deps.fetch(await downloadUrlFor(b));
-    if (!r.ok) throw new Error(`הורדת הקובץ נכשלה (${r.status})`);
-    const buf = Buffer.from(await r.arrayBuffer());
-    const type = detectType(buf, fd.mimeType);
+    const buf = await getBuffer();
+    const type = detectType(buf, mimeHint);
     const name = `${receivedAt.slice(0, 10)}-${intakeId}.${EXT[type] ?? 'bin'}`;
     fs.writeFileSync(path.join(INVOICE_DIR, name), buf);
     setIntake(intakeId, { file: `/media/invoices/${name}`, mime_type: type });
-    await readInvoice(intakeId, buf, type, fd.caption ?? '');
+    await readInvoice(intakeId, buf, type, caption ?? '');
   } catch (err) {
     setIntake(intakeId, { status: 'failed', error: String(err.message).slice(0, 300) });
   }
@@ -184,6 +226,34 @@ export async function retryIntake(id) {
   return getIntake(id);
 }
 
+// ---------- importing many files (a chat export) ----------
+
+const importJob = { running: false, since: null, startedAt: null, finishedAt: null, found: 0, done: 0, results: {}, error: null };
+
+/**
+ * Runs tasks (each returns an intake status) one after another in the background.
+ * Progress is in whatsappStatus().importJob.
+ */
+export function startImportJob(meta, tasks) {
+  if (importJob.running) throw Object.assign(new Error('ייבוא כבר רץ, חכו שיסתיים'), { status: 409 });
+  Object.assign(importJob, { ...meta, running: true, startedAt: nowIso(), finishedAt: null, found: tasks.length, done: 0, results: {}, error: null });
+  (async () => {
+    try {
+      for (const task of tasks) {
+        const result = await task().catch(() => 'failed');
+        importJob.results[result] = (importJob.results[result] ?? 0) + 1;
+        importJob.done += 1;
+      }
+    } catch (err) {
+      importJob.error = err.message;
+    } finally {
+      importJob.running = false;
+      importJob.finishedAt = nowIso();
+    }
+  })();
+  return { ...importJob };
+}
+
 export const dismissIntake = (id) => setIntake(id, { status: 'dismissed' });
 
 const maskPhone = (p) => (p.length > 6 ? `${p.slice(0, 5)}•••${p.slice(-3)}` : p);
@@ -198,6 +268,7 @@ export function whatsappStatus() {
     lastPollAt: state.lastPollAt,
     lastError: state.lastError,
     warnings: state.warnings,
+    importJob: importJob.startedAt ? { ...importJob } : null,
     // Files that did not become an expense and were not dismissed
     attention: rows("SELECT * FROM expense_intake WHERE status IN ('failed', 'not_invoice', 'pending') ORDER BY received_at DESC LIMIT 30"),
     recent: rows("SELECT * FROM expense_intake WHERE status != 'dismissed' ORDER BY received_at DESC LIMIT 10"),
