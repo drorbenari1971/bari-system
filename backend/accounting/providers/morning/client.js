@@ -142,7 +142,10 @@ function apiError(status, json, retryAfterMs) {
   const text = status === 429 ? 'Morning מגבילה כרגע את קצב הבקשות. ננסה שוב מאוחר יותר.'
     : status === 401 ? 'Morning דחתה את ההרשאה. בדקו את פרטי החיבור.'
       : `Morning החזירה שגיאה ${json.errorCode ?? status}${message ? `: ${message}` : ''}.`;
-  return new AccountingError(text, { code, status, retryable: status === 429 || status >= 500, retryAfterMs });
+  return new AccountingError(text, {
+    code, status, retryable: status === 429 || status >= 500, retryAfterMs,
+    details: { errorCode: json.errorCode ?? null, errorMessage: message ?? null },
+  });
 }
 
 /** For tests: forget cached tokens. */

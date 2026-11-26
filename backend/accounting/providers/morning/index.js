@@ -2,7 +2,9 @@
 import { MorningClient, ENVIRONMENTS } from './client.js';
 import {
   toCanonicalCustomer, toCanonicalDocument, toMorningClientRequest, toMorningReceiptRequest, toCatalogItem,
+  toMorningPaymentFormRequest, PAYMENT_GROUP_CODE, toMorningItemRequest,
 } from './mapper.js';
+import { AccountingError } from '../../errors.js';
 import * as webhooks from './webhooks.js';
 
 /** @param {import('../base.js').Connection} conn @param {object} [deps] */
@@ -11,6 +13,10 @@ export const clientFor = (conn, deps) => new MorningClient({
   clientId: conn.credentials.clientId,
   clientSecret: conn.credentials.clientSecret,
 }, deps);
+
+/** Morning's answer to a create request identical to an existing record ("קיימת כבר בקשה עם נתונים זהים"). */
+const EXISTING_CLIENT_CODE = 1010;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 /** @type {import('../base.js').AccountingProvider} */
 const morning = {
@@ -25,6 +31,9 @@ const morning = {
   // "last updated" field or filter.
   capabilities: {
     issuesReceipts: true,
+    managesCatalog: true, // items: add, update, delete
+    collectsPayments: true, // the payment page (POST /payments/form); the receipt is issued by Morning
+    paymentGroups: Object.keys(PAYMENT_GROUP_CODE),
     webhooks: true,
     lineItems: true,
     pdfLinks: true,
@@ -85,9 +94,39 @@ const morning = {
     return items;
   },
 
-  /** Creates a client card. Never retried after a network or server failure (err.uncertain). */
+  /** Adds a catalog item. Never retried after a network or server failure (err.uncertain). */
+  async createItem(conn, item, deps) {
+    return toCatalogItem(await clientFor(conn, deps).request('POST', '/items', toMorningItemRequest(item), { creates: true }));
+  },
+
+  /** Changes only the given fields of a catalog item (Morning applies a partial update). */
+  async updateItem(conn, externalId, patch, deps) {
+    return toCatalogItem(await clientFor(conn, deps).request('PUT', `/items/${encodeURIComponent(externalId)}`, toMorningItemRequest(patch, { partial: true })));
+  },
+
+  /** Deletes a catalog item. One that Morning no longer has counts as deleted. */
+  async deleteItem(conn, externalId, deps) {
+    try {
+      await clientFor(conn, deps).request('DELETE', `/items/${encodeURIComponent(externalId)}`);
+    } catch (err) {
+      if (err.code !== 'not_found') throw err;
+    }
+  },
+
+  /**
+   * Creates a client card. Never retried after a network or server failure (err.uncertain).
+   * Morning refuses a second card with the same details (error 1010) and names the existing card in the
+   * message: that card is returned instead, so the order goes on with it.
+   */
   async createCustomer(conn, customer, deps) {
-    return toCanonicalCustomer(await clientFor(conn, deps).request('POST', '/clients', toMorningClientRequest(customer), { creates: true }));
+    try {
+      return toCanonicalCustomer(await clientFor(conn, deps).request('POST', '/clients', toMorningClientRequest(customer), { creates: true }));
+    } catch (err) {
+      const existingId = err.details?.errorCode === EXISTING_CLIENT_CODE ? String(err.details.errorMessage ?? '').match(UUID_RE)?.[0] : null;
+      const existing = existingId ? await morning.getCustomer(conn, existingId, deps) : null;
+      if (!existing) throw err;
+      return existing;
+    }
   },
 
   /** The receipt as a PDF (base64) without creating anything. */
@@ -100,6 +139,19 @@ const morning = {
   async createReceipt(conn, order, deps) {
     const r = await clientFor(conn, deps).request('POST', '/documents', toMorningReceiptRequest(order), { creates: true });
     return { externalId: String(r?.id ?? ''), number: String(r?.number ?? ''), pdfUrl: r?.url?.he ?? r?.url?.origin ?? '' };
+  },
+
+  /**
+   * A payment page for the order (Morning's default clearing terminal). Never retried after a network
+   * or server failure (err.uncertain): a second page for the same order could be paid twice.
+   * @returns {Promise<{ url: string }>}
+   */
+  async createPaymentForm(conn, order, { group, ref, emails }, deps) {
+    const r = await clientFor(conn, deps).request('POST', '/payments/form', toMorningPaymentFormRequest(order, { group, ref, emails }), { creates: true });
+    if (r?.success === false || !r?.url) {
+      throw new AccountingError(`Morning לא יצרה דף תשלום${r?.errorDescription ? `: ${r.errorDescription}` : ''}${r?.errorCode ? ` (קוד ${r.errorCode})` : ''}.`, { code: 'payment_refused' });
+    }
+    return { url: String(r.url) };
   },
 
   /** Receipts of a client on a date, to check whether an uncertain issue went through. */

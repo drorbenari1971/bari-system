@@ -44,6 +44,12 @@
  *   listItems(conn), createCustomer(conn, customer), previewReceipt(conn, order), createReceipt(conn, order),
  *   findReceipts(conn, { clientId, date }). Create calls mark failures that may have gone through with err.uncertain.
  * Optional: deleteCustomer(conn, externalId, { active }) -> 'deleted' | 'not_found' ("מחיקת לקוח").
+ * Required when capabilities.managesCatalog is true ("מוצרים" in the settings screen):
+ *   createItem(conn, { name, description, price }) -> item, updateItem(conn, id, patch) -> item, deleteItem(conn, id).
+ * Required when capabilities.collectsPayments is true (online collection, the provider issues the receipt):
+ *   capabilities.paymentGroups (groups of paymentMethods.js it can collect), and
+ *   createPaymentForm(conn, order, { group, ref, emails }) -> { url }; the webhook topic that reports a
+ *   payment returns refs of kind 'payment' with the payment as data (see providers/morning/webhooks.js).
  * @property {object} [webhooks]  required when capabilities.webhooks is true:
  *   { SECRET_LENGTH, KEPT_HEADERS, supportedTopics(), verifySignature(secret, rawBody, signature),
  *     describeDelivery(headers), readDelivery(topic, rawBody) } (see providers/morning/webhooks.js)
@@ -52,6 +58,8 @@
 const REQUIRED_FUNCTIONS = ['testConnection', 'listCustomers', 'getCustomer', 'listDocuments', 'getDocument'];
 const RECEIPT_FUNCTIONS = ['listItems', 'createCustomer', 'previewReceipt', 'createReceipt', 'findReceipts'];
 const WEBHOOK_FUNCTIONS = ['supportedTopics', 'verifySignature', 'describeDelivery', 'readDelivery'];
+const PAYMENT_FUNCTIONS = ['createPaymentForm'];
+const CATALOG_FUNCTIONS = ['listItems', 'createItem', 'updateItem', 'deleteItem'];
 const CAPABILITY_KEYS = ['webhooks', 'lineItems', 'pdfLinks', 'updatedSinceFilter', 'documentUpdateEvents'];
 
 /** Fails fast at startup if a provider does not implement the contract. */
@@ -64,6 +72,13 @@ export function assertProvider(p) {
   for (const fn of REQUIRED_FUNCTIONS) if (typeof p?.[fn] !== 'function') problems.push(fn);
   if (p?.capabilities?.issuesReceipts) {
     for (const fn of RECEIPT_FUNCTIONS) if (typeof p[fn] !== 'function') problems.push(fn);
+  }
+  if (p?.capabilities?.managesCatalog) {
+    for (const fn of CATALOG_FUNCTIONS) if (typeof p[fn] !== 'function') problems.push(fn);
+  }
+  if (p?.capabilities?.collectsPayments) {
+    for (const fn of PAYMENT_FUNCTIONS) if (typeof p[fn] !== 'function') problems.push(fn);
+    if (!Array.isArray(p.capabilities.paymentGroups) || !p.capabilities.paymentGroups.length) problems.push('capabilities.paymentGroups');
   }
   if (p?.capabilities?.webhooks) {
     for (const fn of WEBHOOK_FUNCTIONS) if (typeof p.webhooks?.[fn] !== 'function') problems.push(`webhooks.${fn}`);

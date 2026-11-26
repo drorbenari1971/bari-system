@@ -22,6 +22,19 @@ const markDeleted = db.prepare('INSERT OR IGNORE INTO acc_deleted_records (conne
 /** True when the owner deleted this provider record here: syncs and webhooks skip it. */
 export const isDeleted = (connectionId, kind, externalId) => !!externalId && !!isDeletedStmt.get(connectionId, kind, String(externalId));
 
+/**
+ * The owner orders again for a customer he deleted here, and the provider still has that customer's
+ * card: the card is no longer skipped, so the customer comes back (its old receipts stay deleted).
+ * Runs inside the caller's transaction. @returns {boolean} true when the card had been deleted
+ */
+export function restoreDeletedCard(connectionId, externalId, { source = 'manual' } = {}) {
+  const row = db.prepare("SELECT customer_id FROM acc_deleted_records WHERE connection_id = ? AND kind = 'customer' AND external_id = ?").get(connectionId, String(externalId));
+  if (!row) return false;
+  db.prepare("DELETE FROM acc_deleted_records WHERE connection_id = ? AND kind = 'customer' AND external_id = ?").run(connectionId, String(externalId));
+  audit.record({ action: 'customer.restored_after_delete', source, entityType: 'customer', entityId: row.customer_id, externalId: String(externalId), before: { deleted: true }, after: { deleted: false, reason: 'new_order' } });
+  return true;
+}
+
 const documentsOnCard = db.prepare('SELECT COUNT(*) AS n FROM acc_documents WHERE connection_id = ? AND customer_external_id = ?');
 
 /** What deleting the customer would do, for the confirmation dialog and as the plan for deleteCustomer. */

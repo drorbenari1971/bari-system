@@ -6,6 +6,8 @@ import { fmtDateTime } from '../../constants.js';
 import { Card, Empty, ErrorNote, Notice, Spinner } from '../../components/ui.jsx';
 import WebhookPanel from './WebhookPanel.jsx';
 import MonitorCard from './MonitorCard.jsx';
+import PaymentMethodsCard from './PaymentMethodsCard.jsx';
+import CatalogCard from './CatalogCard.jsx';
 
 const STATUS = {
   ok: { label: 'מחובר', icon: CheckCircle2, cls: 'text-sage-700' },
@@ -91,6 +93,8 @@ export default function SyncSettings() {
         )}
       </Card>
       <MonitorCard onChanged={refreshAudit} />
+      {connections.filter((c) => c.provider === 'morning' && c.enabled).map((c) => <CatalogCard key={`catalog-${c.id}`} connection={c} />)}
+      {connections.filter((c) => c.provider === 'morning').map((c) => <PaymentMethodsCard key={c.id} connection={c} />)}
       <FlagsCard onChanged={refreshAudit} />
       <ChangeHistory refreshKey={auditKey} />
     </div>

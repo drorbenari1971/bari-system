@@ -352,7 +352,7 @@ CREATE TABLE IF NOT EXISTS acc_orders (
   id                   INTEGER PRIMARY KEY AUTOINCREMENT,
   order_key            TEXT NOT NULL UNIQUE,             -- one per opened form: repeats return the same order
   connection_id        INTEGER NOT NULL REFERENCES acc_connections(id),
-  status               TEXT NOT NULL DEFAULT 'draft',    -- draft | client_created | issuing | issued | failed | uncertain
+  status               TEXT NOT NULL DEFAULT 'draft',    -- draft | client_created | issuing | issued | failed | uncertain | awaiting_payment | paid
   customer_id          INTEGER REFERENCES customers(id),
   customer_external_id TEXT,
   customer_name        TEXT NOT NULL DEFAULT '',
@@ -369,6 +369,39 @@ CREATE TABLE IF NOT EXISTS acc_orders (
   updated_at           TEXT NOT NULL DEFAULT ${NOW}
 );
 CREATE INDEX IF NOT EXISTS idx_acc_orders_status ON acc_orders(status, id);
+
+-- Payment requests ("שלח בקשת תשלום"): one row per attempt to collect an order online through the
+-- provider's payment page. The provider collects the money and issues the receipt; this table follows
+-- the attempt. public_ref is a random reference sent to the provider (never the internal ID), and is
+-- how the provider's payment notice finds its request. No card numbers are stored.
+CREATE TABLE IF NOT EXISTS acc_payment_requests (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  public_ref            TEXT NOT NULL UNIQUE,
+  order_id              INTEGER NOT NULL REFERENCES acc_orders(id),
+  connection_id         INTEGER NOT NULL REFERENCES acc_connections(id),
+  method                TEXT NOT NULL,                      -- paymentMethods.js id
+  status                TEXT NOT NULL DEFAULT 'creating',   -- creating | pending | paid | failed | cancelled | refunded
+  amount                INTEGER NOT NULL,                   -- agorot requested
+  url                   TEXT,                               -- the provider's payment page
+  emailed_to            TEXT,                               -- the provider emailed the link here (if asked)
+  provider_payment_id   TEXT,                               -- the provider's payment ID (from the payment notice)
+  transactions          TEXT NOT NULL DEFAULT '[]',         -- [{ id, gateway, gatewayTransactionId, total, installments, type, createdAt }]
+  paid_amount           INTEGER,                            -- agorot actually paid
+  paid_at               TEXT,
+  document_external_id  TEXT,                               -- the receipt the provider issued
+  document_number       TEXT,
+  pdf_url               TEXT,
+  note                  TEXT,                               -- something the owner should look at (amount differs, paid after cancel...)
+  error                 TEXT,
+  expires_at            TEXT NOT NULL,
+  cancelled_at          TEXT,
+  created_at            TEXT NOT NULL DEFAULT ${NOW},
+  updated_at            TEXT NOT NULL DEFAULT ${NOW}
+);
+CREATE INDEX IF NOT EXISTS idx_acc_payment_requests_order ON acc_payment_requests(order_id, id);
+CREATE INDEX IF NOT EXISTS idx_acc_payment_requests_status ON acc_payment_requests(status, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_acc_payment_requests_payment
+  ON acc_payment_requests(connection_id, provider_payment_id) WHERE provider_payment_id IS NOT NULL;
 
 -- Provider records of customers the owner deleted here ("מחיקת לקוח"): syncs and webhooks skip them,
 -- so a deleted customer and its receipts do not come back.

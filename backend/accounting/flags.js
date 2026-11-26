@@ -1,5 +1,6 @@
 // Feature flags (docs/customers-module-design.md, section 18).
-// - Defaults: on, except webhooks (WEBHOOKS_ENABLED), which is off until turned on in the settings screen.
+// - Defaults: on, except webhooks (WEBHOOKS_ENABLED) and payment requests (FEATURE_PAYMENT_REQUESTS),
+//   which are off until turned on in the settings screen.
 // - backend/.env can lock a flag (e.g. FEATURE_AUTO_SYNC=false); the screen then shows it as locked.
 //   A flag with offOnlyInEnv can only be locked OFF from .env: turning it on is possible only in the screen.
 import './schema.js'; // tables must exist before statements are prepared
@@ -15,6 +16,7 @@ export const FLAGS = {
   autoSync: { label: 'כל התזמונים האוטומטיים', env: 'FEATURE_AUTO_SYNC', default: true },
   biCache: { label: 'סיכומי BI מוכנים מראש', env: 'FEATURE_BI_CACHE', default: true },
   liveDashboard: { label: 'עדכונים חיים במסכים', env: 'FEATURE_LIVE_DASHBOARD', default: true },
+  paymentRequests: { label: 'גבייה דרך Morning (בקשות תשלום)', env: 'FEATURE_PAYMENT_REQUESTS', default: false, offOnlyInEnv: true },
 };
 
 /** The value .env forces, or null. */

@@ -13,8 +13,11 @@ import * as flags from '../accounting/flags.js';
 import * as customers from '../accounting/customersQuery.js';
 import { dashboard } from '../accounting/bi.js';
 import * as orders from '../accounting/orders.js';
+import * as catalog from '../accounting/catalog.js';
 import * as customerDelete from '../accounting/customerDelete.js';
 import { findCustomerMatches } from '../accounting/customerMatch.js';
+import * as payments from '../accounting/paymentRequests.js';
+import { methodsFor, validateEnabledMethods } from '../accounting/paymentMethods.js';
 import { CUSTOMER_SYNC_MINUTES } from '../accounting/polling.js';
 import { AccountingError } from '../accounting/errors.js';
 
@@ -48,7 +51,7 @@ router.post('/connections', wrap(async (req, res) => {
   res.status(201).json(connections.createConnection({ provider, label, environment, credentials: credentials ?? {} }));
 }));
 
-const EDITABLE_SETTINGS = ['customerSyncMinutes'];
+const EDITABLE_SETTINGS = ['customerSyncMinutes', 'paymentMethods'];
 router.put('/connections/:id', wrap(async (req, res) => {
   const { label, environment, credentials, enabled, settings } = req.body ?? {};
   if (settings !== undefined && (typeof settings !== 'object' || Object.keys(settings).some((k) => !EDITABLE_SETTINGS.includes(k)))) {
@@ -57,6 +60,7 @@ router.put('/connections/:id', wrap(async (req, res) => {
   if (settings?.customerSyncMinutes !== undefined && !CUSTOMER_SYNC_MINUTES.includes(Number(settings.customerSyncMinutes))) {
     throw new AccountingError('תדירות סנכרון לא נתמכת', { code: 'validation' });
   }
+  if (settings?.paymentMethods !== undefined) settings.paymentMethods = validateEnabledMethods(settings.paymentMethods);
   res.json(connections.updateConnection(idParam(req), { label, environment, credentials, enabled, settings }));
 }));
 
@@ -170,7 +174,13 @@ const connectionParam = (v) => {
   if (!Number.isInteger(id) || id < 1) throw new AccountingError('חסר חיבור', { code: 'validation' });
   return id;
 };
-router.get('/orders/catalog', wrap(async (req, res) => res.json(await orders.catalog(connectionParam(req.query.connectionId)))));
+router.get('/orders/catalog', wrap(async (req, res) => res.json(await catalog.listCatalog(connectionParam(req.query.connectionId)))));
+
+// Products in Morning ("מוצרים" in the settings screen).
+router.get('/catalog', wrap(async (req, res) => res.json(await catalog.listCatalog(connectionParam(req.query.connectionId), { fresh: true }))));
+router.post('/catalog', wrap(async (req, res) => res.status(201).json(await catalog.addItem(connectionParam(req.body?.connectionId), req.body?.item ?? {}))));
+router.put('/catalog/:itemId', wrap(async (req, res) => res.json(await catalog.updateItem(connectionParam(req.body?.connectionId), req.params.itemId, req.body?.item ?? {}))));
+router.delete('/catalog/:itemId', wrap(async (req, res) => res.json(await catalog.removeItem(connectionParam(req.query.connectionId), req.params.itemId))));
 
 router.post('/orders/preview', wrap(async (req, res) => {
   const { connectionId, order } = req.body ?? {};
@@ -194,6 +204,28 @@ router.get('/orders/:id', wrap(async (req, res) => {
 }));
 
 router.post('/orders/:id/reconcile', wrap(async (req, res) => res.json(await orders.reconcileOrder(idParam(req)))));
+
+// Collection through the provider's payment page ("שלח בקשת תשלום").
+router.get('/payment-methods', wrap(async (req, res) => {
+  const conn = connections.getConnection(connectionParam(req.query.connectionId));
+  if (!conn) throw new AccountingError('החיבור לא נמצא', { code: 'not_found' });
+  const provider = getProvider(conn.provider);
+  res.json({
+    collectionEnabled: flags.isEnabled('paymentRequests') && !!provider.capabilities.collectsPayments,
+    methods: methodsFor(provider, conn.settings),
+  });
+}));
+router.post('/orders/payment-request', wrap(async (req, res) => {
+  const { connectionId, orderKey, order, method, sendEmail } = req.body ?? {};
+  res.json(await payments.requestPayment(connectionParam(connectionId), orderKey, order, { method: String(method ?? ''), sendEmail: sendEmail === true }));
+}));
+router.get('/payment-requests', wrap(async (req, res) => {
+  const { status, attention, limit } = req.query;
+  res.json(payments.listPaymentRequests({ status: status ? String(status) : undefined, attention: attention === '1', limit: Number(limit) || undefined }));
+}));
+router.get('/payment-requests/:id', wrap(async (req, res) => res.json(payments.getPaymentRequest(idParam(req)))));
+router.post('/payment-requests/:id/cancel', wrap(async (req, res) => res.json(payments.cancelPaymentRequest(idParam(req)))));
+router.post('/payment-requests/:id/sent', wrap(async (req, res) => res.json(payments.markLinkSent(idParam(req), String(req.body?.channel ?? '')))));
 
 router.get('/flags', (req, res) => res.json(flags.listFlags()));
 

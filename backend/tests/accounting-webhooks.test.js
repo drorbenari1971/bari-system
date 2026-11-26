@@ -242,7 +242,7 @@ test('document/created is not active yet; unknown topics and unreadable bodies a
   assert.equal(await deliver({ body: { name: 'בלי מזהה' } }), 200);
   assert.equal(lastDelivery().outcome, 'unreadable');
   assert.equal(webhookJobs().length, jobs);
-  assert.deepEqual(morning.webhooks.supportedTopics(), ['client/created']);
+  assert.deepEqual(morning.webhooks.supportedTopics(), ['client/created', 'payment/received']);
 });
 
 test('a disabled connection acknowledges and does nothing', async () => {

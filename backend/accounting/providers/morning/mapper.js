@@ -124,6 +124,22 @@ export function toMorningClientRequest(c) {
   return body;
 }
 
+/**
+ * An order's lines as Morning income rows (prices in shekels; VAT follows the business type).
+ * The payment page accepts catalog numbers but not item IDs.
+ */
+function incomeRows(order, { itemIds = true } = {}) {
+  return order.lines.map((l) => ({
+    description: l.description,
+    quantity: l.quantity,
+    price: shekels(l.unitPrice),
+    currency: 'ILS',
+    vatType: 0,
+    ...(itemIds && l.itemId ? { itemId: l.itemId } : {}),
+    ...(l.sku ? { catalogNum: l.sku } : {}),
+  }));
+}
+
 /** The receipt (type 400) for an order. Prices in shekels; VAT follows the business type. */
 export function toMorningReceiptRequest(order) {
   const p = order.payment;
@@ -141,19 +157,97 @@ export function toMorningReceiptRequest(order) {
     signed: true,
     date: order.receipt.date,
     client,
-    income: order.lines.map((l) => ({
-      description: l.description,
-      quantity: l.quantity,
-      price: shekels(l.unitPrice),
-      currency: 'ILS',
-      vatType: 0,
-      ...(l.itemId ? { itemId: l.itemId } : {}),
-      ...(l.sku ? { catalogNum: l.sku } : {}),
-    })),
+    income: incomeRows(order),
     payment: [payment],
   };
   if (order.receipt.description) body.description = order.receipt.description;
   if (order.receipt.remarks) body.remarks = order.receipt.remarks;
+  return body;
+}
+
+// ---- Online collection (payment page) ----
+
+/** Morning's code for each payment group (payment page `group`), per the official spec. */
+export const PAYMENT_GROUP_CODE = { card: 100, paypal: 110, bit: 120, google_pay: 150, apple_pay: 160 };
+
+/**
+ * The payment page request for an order: after payment, Morning issues the receipt (type 400) itself.
+ * `custom` carries our random reference, so the payment notice finds its request.
+ * @param {object} order   canonical order (customer with its Morning card)
+ * @param {{ group: string, ref: string, emails: string[] }} options  emails: Morning sends the link there
+ */
+export function toMorningPaymentFormRequest(order, { group, ref, emails }) {
+  const client = { id: order.customer.externalId, name: order.customer.name, emails };
+  if (order.customer.mobile) client.mobile = order.customer.mobile;
+  const body = {
+    description: order.receipt.description || `הזמנה של ${order.customer.name}`,
+    type: 400,
+    amount: shekels(order.total),
+    currency: 'ILS',
+    vatType: 0,
+    lang: 'he',
+    maxPayments: 1,
+    group: PAYMENT_GROUP_CODE[group],
+    client,
+    income: incomeRows(order, { itemIds: false }),
+    custom: ref,
+  };
+  if (order.receipt.remarks) body.remarks = order.receipt.remarks;
+  return body;
+}
+
+/** Our payment reference inside Morning's `custom` (a string, or an object holding it). */
+const REF_RE = /^bpr_[A-Za-z0-9_-]{22,64}$/;
+function findRef(value, depth = 0) {
+  if (typeof value === 'string') return REF_RE.test(value) ? value : null;
+  if (!value || typeof value !== 'object' || depth > 3) return null;
+  for (const v of Object.values(value)) {
+    const found = findRef(v, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * A `payment/received` notice in our shape. Card digits, payer details and authorization codes are
+ * left out: what is kept is enough to follow the money (transaction IDs, gateway, amounts, times).
+ * @returns {{ providerPaymentId: string, ref: string|null, total: number, paidAt: string, channel: string,
+ *   transactions: { id: string, gateway: string, gatewayTransactionId: string, total: number, installments: number|null, type: string, createdAt: string|null }[] } | null}
+ */
+export function toCanonicalPayment(body) {
+  const transactions = (Array.isArray(body?.transactions) ? body.transactions : []).map((t) => ({
+    id: text(t?.id),
+    gateway: text(t?.gateway),
+    gatewayTransactionId: text(t?.gatewayTransactionId),
+    total: toAgorot(t?.total),
+    installments: Number.isInteger(t?.installments) ? t.installments : null,
+    type: text(t?.paymentMethod?.type),
+    createdAt: Number.isFinite(t?.createdAt) ? new Date(t.createdAt).toISOString() : null,
+  }));
+  const providerPaymentId = text(body?.id) || transactions[0]?.id || '';
+  if (!providerPaymentId) return null;
+  const times = transactions.map((t) => t.createdAt).filter(Boolean).sort();
+  return {
+    providerPaymentId,
+    ref: findRef(body?.custom),
+    total: toAgorot(body?.total ?? transactions.reduce((n, t) => n + t.total / 100, 0)),
+    paidAt: times.at(-1) ?? new Date().toISOString(),
+    channel: text(body?.channel),
+    transactions,
+  };
+}
+
+/**
+ * A catalog item for Morning (prices in shekels). Morning requires a description: an empty one is
+ * saved as the name.
+ * @param {{ name?: string, description?: string, price?: number }} item  price in agorot; on update only changed fields
+ */
+export function toMorningItemRequest(item, { partial = false } = {}) {
+  const body = {};
+  if (item.name !== undefined) body.name = item.name;
+  if (item.description !== undefined || !partial) body.description = item.description || item.name;
+  if (item.price !== undefined) body.price = shekels(item.price);
+  if (!partial) body.currency = 'ILS';
   return body;
 }
 

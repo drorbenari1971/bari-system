@@ -3,25 +3,24 @@
 // receipt cannot be deleted. Each opened form has its own order key, so a repeated submit never
 // issues a second receipt.
 //
+// Payment: either the money was already received (the receipt is issued here, as before), or it is
+// collected through Morning's payment page ("שלח בקשת תשלום"; Morning issues the receipt after payment).
+// The payment methods come from the server (paymentMethods.js), never from a list in this file.
+//
 // The customer step finds the right path by itself: while a new customer is typed, an existing one
 // with the same phone, email or name is found (GET /customers/match) and the form moves to it; a search
 // that finds nobody offers to continue as a new customer with what was typed. The server checks again
 // on submit, so a duplicate customer is never created.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Trash2, Eye, FileCheck2, Search, AlertTriangle, CheckCircle2, ExternalLink, RotateCcw, Info, X, UserPlus } from 'lucide-react';
+import { Plus, Trash2, Eye, FileCheck2, Search, AlertTriangle, CheckCircle2, ExternalLink, RotateCcw, Info, X, UserPlus, Send } from 'lucide-react';
 import { api } from '../../api.js';
 import { Modal, ErrorNote, Spinner } from '../../components/ui.jsx';
 import { parseAmount, amountToInput, toDateInput } from '../../financeSummary.js';
 import { fmtMoney } from './customerFormat.js';
+import PaymentRequestStatus from './PaymentRequestStatus.jsx';
 
-const PAYMENT_OPTIONS = [
-  { id: 'Bit', label: 'Bit', method: 'app', app: 'Bit' },
-  { id: 'PayBox', label: 'PayBox', method: 'app', app: 'PayBox' },
-  { id: 'bank_transfer', label: 'העברה בנקאית', method: 'bank_transfer', app: '' },
-  { id: 'cash', label: 'מזומן', method: 'cash', app: '' },
-  { id: 'card', label: 'כרטיס אשראי', method: 'card', app: '' },
-  { id: 'other', label: 'אחר', method: 'other', app: '' },
-];
+/** Methods that print no reference on the receipt. */
+const NO_REFERENCE = ['bank_transfer', 'cash', 'card'];
 const MATCH_DELAY_MS = 400;
 const EMPTY_CUSTOMER = { name: '', mobile: '', email: '', address: '', city: '', taxId: '', remarks: '' };
 const MATCH_LABEL = { phone: 'אותו טלפון', email: 'אותו מייל', name: 'אותו שם' };
@@ -157,7 +156,10 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
   const [candidates, setCandidates] = useState(null);
   const checkedKey = useRef('');
   const [lines, setLines] = useState([emptyLine()]);
-  const [pay, setPay] = useState({ option: 'Bit', date: today, reference: '' });
+  const [pay, setPay] = useState({ option: '', date: today, reference: '' });
+  const [methods, setMethods] = useState([]);
+  const [collectionEnabled, setCollectionEnabled] = useState(false);
+  const [collect, setCollect] = useState({ on: false, method: '', sendEmail: false });
   const [receipt, setReceipt] = useState({ date: today, description: '', remarks: '', sendEmail: false });
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
@@ -172,6 +174,13 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
       if (!conn) { setError('אין חיבור פעיל ל-Morning. הגדירו אותו בלשונית "סנכרון והגדרות".'); return; }
       setConnectionId(conn.id);
       api.get(`/accounting/orders/catalog?connectionId=${conn.id}`).then(setCatalog).catch((e) => setError(`לא ניתן לטעון את קטלוג המוצרים: ${e.message}`));
+      api.get(`/accounting/payment-methods?connectionId=${conn.id}`).then((r) => {
+        const enabled = r.methods.filter((m) => m.enabled);
+        setMethods(enabled);
+        setCollectionEnabled(r.collectionEnabled && enabled.some((m) => m.channel === 'provider'));
+        setPay((p) => (p.option ? p : { ...p, option: (enabled.find((m) => m.id === 'bit') ?? enabled[0])?.id ?? '' }));
+        setCollect((c) => (c.method ? c : { ...c, method: enabled.find((m) => m.channel === 'provider')?.id ?? '' }));
+      }).catch((e) => setError(`לא ניתן לטעון את אמצעי התשלום: ${e.message}`));
     }).catch((e) => setError(e.message));
   }, [open]);
   useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
@@ -208,7 +217,10 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
 
   const total = useMemo(() => lines.reduce((n, l) => n + lineTotal(l), 0), [lines]);
   const customerEmail = mode === 'existing' ? picked?.email : nc.email.trim();
-  const option = PAYMENT_OPTIONS.find((o) => o.id === pay.option);
+  const customerPhone = mode === 'existing' ? picked?.phone : nc.mobile.trim();
+  const option = methods.find((m) => m.id === pay.option);
+  const onlineMethods = methods.filter((m) => m.channel === 'provider');
+  const collecting = collect.on && collectionEnabled;
 
   const setLine = (key, patch) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...patch } : l)));
   const pickItem = (key, itemId) => {
@@ -222,7 +234,7 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
       description: l.description, quantity: Number(l.quantity), unitPrice: parseAmount(l.price) ?? -1,
       itemId: l.itemId || undefined, sku: undefined,
     })),
-    payment: { method: option.method, app: option.app, amount: total, date: pay.date, reference: pay.reference },
+    payment: { method: option?.receipt.method, app: option?.receipt.app ?? '', amount: total, date: pay.date, reference: pay.reference },
     receipt,
   });
 
@@ -243,14 +255,25 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
       setResult(r);
       setConfirming(false);
       if (r.status === 'issued') onIssued?.(r);
-    } catch (e) {
-      setConfirming(false);
-      // The server found the customer after all (checked again on submit): nothing was created.
-      if (e.code === 'duplicate_customer' && e.details?.customers?.length) {
-        if (e.details.customers.length === 1) switchToExisting(e.details.customers[0], 'הלקוח כבר קיים במערכת ולכן לא נוצר לקוח חדש. עברנו ללקוח הקיים: בדקו והפיקו את הקבלה.');
-        else { setCandidates(e.details); setNotice({ tone: 'warn', text: e.message }); }
-      } else setError(e.message);
-    } finally { setBusy(null); }
+    } catch (e) { handleSubmitError(e); } finally { setBusy(null); }
+  };
+
+  /** Collect through Morning: the same order, then a payment page instead of a receipt. */
+  const requestPayment = async () => {
+    setBusy('collect'); setError(null);
+    try {
+      const r = await api.post('/accounting/orders/payment-request', { connectionId, orderKey, order: buildOrder(), method: collect.method, sendEmail: collect.sendEmail });
+      setResult({ ...r.order, payment: r.payment });
+    } catch (e) { handleSubmitError(e); } finally { setBusy(null); }
+  };
+
+  // The server found the customer after all (checked again on submit): nothing was created.
+  const handleSubmitError = (e) => {
+    setConfirming(false);
+    if (e.code === 'duplicate_customer' && e.details?.customers?.length) {
+      if (e.details.customers.length === 1) switchToExisting(e.details.customers[0], 'הלקוח כבר קיים במערכת ולכן לא נוצר לקוח חדש. עברנו ללקוח הקיים: בדקו ושלחו שוב.');
+      else { setCandidates(e.details); setNotice({ tone: 'warn', text: e.message }); }
+    } else setError(e.message);
   };
 
   const reconcile = async () => {
@@ -266,7 +289,7 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
     setOrderKey(crypto.randomUUID());
     setMode('new'); setPicked(null);
     setNc(EMPTY_CUSTOMER); setNotice(null); setCandidates(null); checkedKey.current = '';
-    setLines([emptyLine()]); setPay({ option: 'Bit', date: today, reference: '' });
+    setLines([emptyLine()]); setPay((p) => ({ ...p, date: today, reference: '' })); setCollect((c) => ({ ...c, on: false, sendEmail: false }));
     setReceipt({ date: today, description: '', remarks: '', sendEmail: false });
     setResult(null); setPreviewUrl(null); setConfirming(false); setError(null);
   };
@@ -279,12 +302,16 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
   };
 
   const customerLabel = mode === 'existing' ? picked?.name : nc.name.trim();
-  const canSubmit = connectionId && total > 0 && (mode === 'existing' ? !!picked : !!nc.name.trim());
+  const canSubmit = connectionId && total > 0 && (mode === 'existing' ? !!picked : !!nc.name.trim()) && (collecting ? !!collect.method : !!option);
 
   return (
     <Modal open={open} onClose={close} title="הזמנה חדשה וקבלה" wide>
       {result ? (
         <div className="space-y-4">
+          {result.payment && (
+            <PaymentRequestStatus payment={result.payment} phone={customerPhone} onChanged={(p) => { setResult((r) => ({ ...r, payment: p })); if (p.status === 'paid') onIssued?.(p); }} />
+          )}
+          {result.payment?.status === 'failed' && <button className="btn-secondary px-3 py-1.5" onClick={() => setResult(null)}>חזרה לטופס</button>}
           {result.status === 'issued' && (
             <div className="rounded-xl border border-sage-200 bg-sage-50 p-4">
               <div className="flex items-center gap-2 font-semibold text-sage-800"><CheckCircle2 className="h-5 w-5" /> הקבלה הופקה ב-Morning</div>
@@ -299,7 +326,7 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
               <button className="btn-secondary mt-3 px-3 py-1.5" onClick={reconcile} disabled={!!busy}>{busy === 'reconcile' ? <Spinner /> : <RotateCcw className="h-4 w-4" />} בדיקה ב-Morning</button>
             </div>
           )}
-          {result.status === 'failed' && (
+          {result.status === 'failed' && !result.payment && (
             <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm">
               <div className="flex items-center gap-2 font-semibold text-red-800"><AlertTriangle className="h-5 w-5" /> הקבלה לא הופקה</div>
               <p className="mt-1">{result.error}</p>
@@ -368,32 +395,57 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
           </section>
 
           <section>
-            <h4 className="mb-2 font-semibold">3. תשלום</h4>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h4 className="font-semibold">3. תשלום</h4>
+              {collectionEnabled && (
+                <div className="flex rounded-xl border border-charcoal-200 p-0.5 text-sm">
+                  {[[false, 'התשלום התקבל'], [true, 'גבייה דרך Morning']].map(([on, label]) => (
+                    <button key={label} type="button" onClick={() => { setCollect({ ...collect, on }); setPreviewUrl(null); }} className={`rounded-lg px-3 py-1 ${collect.on === on ? 'bg-sage-600 text-white' : 'text-charcoal-600'}`}>{label}</button>
+                  ))}
+                </div>
+              )}
+            </div>
+            {collecting ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-2">
+                  {onlineMethods.map((m) => (
+                    <button key={m.id} type="button" onClick={() => setCollect({ ...collect, method: m.id })}
+                      className={`rounded-lg border px-3 py-1.5 text-sm ${collect.method === m.id ? 'border-sage-500 bg-sage-50 font-medium text-sage-800' : 'border-charcoal-200 text-charcoal-600'}`}>{m.label}</button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={collect.sendEmail} disabled={!customerEmail} onChange={(e) => setCollect({ ...collect, sendEmail: e.target.checked })} />
+                  Morning תשלח ללקוח את קישור התשלום במייל{customerEmail ? <span className="text-charcoal-500" dir="ltr"> ({customerEmail})</span> : <span className="text-charcoal-400"> (אין מייל ללקוח)</span>}
+                </label>
+                <p className="text-xs text-charcoal-500">הלקוח משלם {fmtMoney(total)} בדף התשלום המאובטח של Morning, ו-Morning מפיקה את הקבלה בעצמה אחרי התשלום. אפשר לשלוח את הקישור גם ב-WhatsApp.</p>
+              </div>
+            ) : (<>
             <div className="grid gap-3 sm:grid-cols-3">
               <Field label="אמצעי תשלום">
                 <select className="input" value={pay.option} onChange={(e) => setPay({ ...pay, option: e.target.value })}>
-                  {PAYMENT_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
+                  {methods.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
                 </select>
               </Field>
               <Field label="תאריך התשלום"><input className="input" type="date" max={today} value={pay.date} onChange={(e) => setPay({ ...pay, date: e.target.value })} /></Field>
-              <Field label="אסמכתה (לא חובה)" hint={option.method === 'bank_transfer' || option.method === 'cash' || option.method === 'card' ? 'לא מודפסת בקבלה באמצעי תשלום זה' : null}>
+              <Field label="אסמכתה (לא חובה)" hint={NO_REFERENCE.includes(option?.receipt.method) ? 'לא מודפסת בקבלה באמצעי תשלום זה' : null}>
                 <input className="input" dir="ltr" value={pay.reference} onChange={(e) => setPay({ ...pay, reference: e.target.value })} />
               </Field>
             </div>
             <p className="mt-1 text-xs text-charcoal-500">סכום התשלום שווה לסכום ההזמנה: {fmtMoney(total)}. לא נשמרים מספרי כרטיס או חשבון בנק.</p>
+            </>)}
           </section>
 
           <section>
             <h4 className="mb-2 font-semibold">4. קבלה</h4>
             <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="תאריך הקבלה"><input className="input" type="date" max={today} value={receipt.date} onChange={(e) => setReceipt({ ...receipt, date: e.target.value })} /></Field>
+              {!collecting && <Field label="תאריך הקבלה"><input className="input" type="date" max={today} value={receipt.date} onChange={(e) => setReceipt({ ...receipt, date: e.target.value })} /></Field>}
               <Field label="תיאור (לא חובה)"><input className="input" value={receipt.description} onChange={(e) => setReceipt({ ...receipt, description: e.target.value })} /></Field>
               <Field label="הערות בקבלה (לא חובה)"><input className="input" value={receipt.remarks} onChange={(e) => setReceipt({ ...receipt, remarks: e.target.value })} /></Field>
             </div>
-            <label className="mt-3 flex items-center gap-2 text-sm">
+            {!collecting && <label className="mt-3 flex items-center gap-2 text-sm">
               <input type="checkbox" checked={receipt.sendEmail} disabled={!customerEmail} onChange={(e) => setReceipt({ ...receipt, sendEmail: e.target.checked })} />
               שליחת הקבלה ללקוח במייל{customerEmail ? <span className="text-charcoal-500" dir="ltr"> ({customerEmail})</span> : <span className="text-charcoal-400"> (אין מייל ללקוח)</span>}
-            </label>
+            </label>}
           </section>
 
           {previewUrl && (
@@ -405,7 +457,12 @@ export default function NewOrderForm({ open, onClose, presetCustomer = null, onI
 
           <ErrorNote error={error} />
 
-          {confirming ? (
+          {collecting ? (
+            <div className="flex flex-wrap gap-2">
+              <button className="btn-primary" onClick={requestPayment} disabled={!canSubmit || !!busy}>{busy === 'collect' ? <Spinner /> : <Send className="h-4 w-4" />} שלח בקשת תשלום</button>
+              <button className="btn-ghost" onClick={close} disabled={!!busy}>ביטול</button>
+            </div>
+          ) : confirming ? (
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
               <p className="font-semibold text-amber-900">להפיק קבלה על {fmtMoney(total)} ל{customerLabel || 'לקוח'}?</p>
               <p className="mt-1 text-amber-900">קבלה היא מסמך חשבונאי: אי אפשר למחוק אותה אחרי ההפקה, רק לבטל אותה במסמך נוסף ב-Morning.{receipt.sendEmail ? ' הקבלה תישלח ללקוח במייל.' : ''}</p>

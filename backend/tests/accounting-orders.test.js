@@ -9,6 +9,7 @@ const cleanup = isolate();
 const { db } = await import('../db.js');
 const connections = await import('../accounting/connections.js');
 const orders = await import('../accounting/orders.js');
+const catalog = await import('../accounting/catalog.js');
 const sync = await import('../accounting/sync.js');
 const audit = await import('../accounting/audit.js');
 const { toMorningReceiptRequest, toMorningClientRequest } = await import('../accounting/providers/morning/mapper.js');
@@ -28,11 +29,16 @@ const api = fakeFetch((c) => {
     const f = state.failClient; state.failClient = null;
     const created = { id: `cl-${++state.n}`, ...c.body, emails: c.body.emails ?? [], creationDate: Math.floor(Date.now() / 1000), lastUpdateDate: Math.floor(Date.now() / 1000) };
     if (f === 'lost') { state.clients.push(created); return { status: 503, body: {} }; } // created, answer lost
+    if (f?.existing) return { status: 400, body: { errorCode: 1010, errorMessage: f.existing } }; // Morning: same details exist
     if (f) return { status: f, body: { errorCode: 2100, errorMessage: 'שגיאה' } };
     state.clients.push(created);
     return { status: 201, body: created };
   }
   if (path === '/clients/search') return { body: { total: state.clients.length, pages: 1, items: state.clients } };
+  if (path.startsWith('/clients/') && c.method === 'GET') {
+    const found = state.clients.find((x) => x.id === decodeURIComponent(path.split('/')[2]));
+    return found ? { body: found } : { status: 404, body: {} };
+  }
   if (path === '/documents/preview') return { body: { file: Buffer.from('%PDF-1.4 preview').toString('base64') } };
   if (path === '/documents' && c.method === 'POST') {
     const f = state.failDoc; state.failDoc = null;
@@ -57,6 +63,7 @@ const api = fakeFetch((c) => {
   return { status: 404, body: {} };
 });
 orders.setOrderDeps({ fetch: api, sleep: noSleep });
+catalog.setCatalogDeps({ fetch: api, sleep: noSleep });
 sync.setProviderDeps({ fetch: api, sleep: noSleep });
 
 const conn = connections.createConnection({ provider: 'morning', environment: 'sandbox', credentials: { clientId: 'id', clientSecret: 's' } });
@@ -120,9 +127,9 @@ test('Morning requests: receipt type 400, prices in shekels, catalog item ids, a
 });
 
 test('catalog and preview: nothing is created', async () => {
-  const items = await orders.catalog(conn.id);
+  const items = await catalog.listCatalog(conn.id);
   assert.deepEqual(items.map((i) => [i.name, i.price]), [['גהי', 8000], ['ציר עצמות 380 מ"ל', 6000]]);
-  await orders.catalog(conn.id);
+  await catalog.listCatalog(conn.id);
   assert.equal(posts('/items/search').length, 1, 'cached');
   const p = await orders.previewOrder(conn.id, order());
   assert.equal(Buffer.from(p.pdfBase64, 'base64').toString(), '%PDF-1.4 preview');
@@ -242,4 +249,36 @@ test('routes: catalog, preview, submit, list uncertain, bad input, disabled conn
   connections.updateConnection(conn.id, { enabled: false });
   assert.equal((await post('/orders', { connectionId: conn.id, orderKey: key(), order: order() })).status, 409);
   connections.updateConnection(conn.id, { enabled: true });
+});
+
+test('a customer deleted here whose card stayed in Morning: a new order reuses that card (Morning error 1010) and brings the customer back', async () => {
+  const { deleteCustomer } = await import('../accounting/customerDelete.js');
+  const { upsertCustomerRecord } = await import('../accounting/customerStore.js');
+  const { toCanonicalCustomer } = await import('../accounting/providers/morning/mapper.js');
+  const cardId = '0e3875ee-0000-4000-8000-07ce2ea10010';
+  const card = { id: cardId, name: 'ישי בדיקה', mobile: '054-7700000', emails: [], active: true, creationDate: 1_800_000_000, lastUpdateDate: 1_800_000_000 };
+  state.clients.push(card);
+  upsertCustomerRecord(conn.id, toCanonicalCustomer(card), { source: 'polling' });
+  upsertDocument(conn.id, toCanonicalDocument({ id: 'doc-yishai', type: 400, number: '70001', status: 0, documentDate: today, creationDate: 1_800_000_000, currency: 'ILS', amountLocal: 120, vatLocal: 0, client: { id: cardId, name: 'ישי בדיקה' }, income: [], payment: [{ type: 1, price: 120 }] }), { source: 'polling' });
+  const oldId = db.prepare("SELECT customer_id FROM customer_identities WHERE kind = 'external_id' AND value = ?").get(cardId).customer_id;
+  const deleted = await deleteCustomer(oldId);
+  assert.deepEqual(deleted.cards, [{ externalId: cardId, morning: 'has_documents' }], 'the card stays in Morning');
+
+  state.failClient = { existing: cardId };
+  const r = await orders.submitOrder(conn.id, key(), order({ customer: { name: 'ישי בדיקה', mobile: '054-7700000', email: '' } }));
+  assert.equal(r.status, 'issued', r.error ?? '');
+  const row = db.prepare('SELECT customer_external_id, customer_id FROM acc_orders WHERE id = ?').get(r.id);
+  assert.equal(row.customer_external_id, cardId, 'the existing Morning card is used');
+  assert.equal(state.clients.filter((x) => x.name === 'ישי בדיקה').length, 1, 'no second card in Morning');
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM acc_deleted_records WHERE kind = 'customer' AND external_id = ?").get(cardId).n, 0, 'the card is no longer skipped');
+  assert.ok(db.prepare("SELECT 1 FROM acc_deleted_records WHERE kind = 'document' AND external_id = 'doc-yishai'").get(), 'the old receipt stays deleted');
+  assert.equal(db.prepare("SELECT display_name FROM customers WHERE id = ?").get(row.customer_id).display_name, 'ישי בדיקה');
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM acc_audit_log WHERE action = 'customer.restored_after_delete'").get().n, 1);
+});
+
+test('Morning error 1010 without a card ID is reported as it is, nothing is guessed', async () => {
+  state.failClient = { existing: 'not an id' };
+  const r = await orders.submitOrder(conn.id, key(), order({ customer: { name: 'שם חדש לגמרי', mobile: '053-1212121', email: '' } }));
+  assert.equal(r.status, 'failed');
+  assert.match(r.error, /1010/);
 });

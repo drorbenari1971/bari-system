@@ -15,6 +15,7 @@ import { isEnabled } from './flags.js';
 import * as queue from './queue.js';
 import { kick } from './worker.js';
 import { tx } from './tx.js';
+import { paymentLog } from './paymentLog.js';
 
 export const LIMITS = {
   maxBodyBytes: 1_000_000,
@@ -24,8 +25,8 @@ export const LIMITS = {
   blockMs: 10 * 60_000,
 };
 const KEEP_ARCHIVE_DAYS = 30;
-// Which job fetches each kind of referenced record (document will be added with the document sync).
-const JOB_FOR_KIND = { customer: 'fetch_customer' };
+// Which job handles each kind of referenced record (document will be added with the document sync).
+const JOB_FOR_KIND = { customer: 'fetch_customer', payment: 'payment_received' };
 const ROUTE = /^\/([a-z0-9-]{1,32})\/([A-Za-z0-9_-]{16,64})$/;
 
 // In-memory protection state (resets on restart, by design).
@@ -87,12 +88,19 @@ export function ingest({ connectionId, provider, headers, rawBody, remoteIp }) {
     return { status, outcome, ...extra };
   };
 
+  // Payment notices are followed step by step in the server log (paymentLog.js); other topics are not.
+  const paymentTopic = meta.topic === 'payment/received';
+  const trace = (event, extra = {}) => { if (paymentTopic) paymentLog(event, { delivery: meta.deliveryId, connection: connectionId, ...extra }); };
+  trace('webhook.received', { bytes: rawBody.length, ip: remoteIp });
+
   const secret = webhookSecret(connectionId);
-  if (!secret) { archive('rejected', { valid: false, reason: 'no_secret' }); return done(401, 'rejected', { reason: 'no_secret' }); }
+  if (!secret) { trace('webhook.signature_rejected', { reason: 'no_secret' }); archive('rejected', { valid: false, reason: 'no_secret' }); return done(401, 'rejected', { reason: 'no_secret' }); }
   if (!hooks.verifySignature(secret, rawBody, headers['x-webhook-signature'])) {
+    trace('webhook.signature_rejected', { reason: 'bad_signature' });
     archive('rejected', { valid: false, reason: 'bad_signature' });
     return done(401, 'rejected', { reason: 'bad_signature' });
   }
+  trace('webhook.signature_verified');
 
   // From here the delivery is genuine: always acknowledge, so Morning does not count a failure.
   if (meta.deliveryId && acceptedBefore.get(connectionId, meta.deliveryId)) { archive('duplicate', { valid: true }); return done(200, 'duplicate'); }
@@ -106,11 +114,12 @@ export function ingest({ connectionId, provider, headers, rawBody, remoteIp }) {
   const jobIds = tx(() => {
     const ids = read.refs.filter((ref) => JOB_FOR_KIND[ref.kind]).map((ref) => queue.enqueue({
       type: JOB_FOR_KIND[ref.kind], source: 'webhook', connectionId,
-      payload: { externalId: ref.externalId }, dedupeKey: `${JOB_FOR_KIND[ref.kind]}:${connectionId}:${ref.externalId}`,
+      payload: { externalId: ref.externalId, ...(ref.data ? { data: ref.data } : {}) }, dedupeKey: `${JOB_FOR_KIND[ref.kind]}:${connectionId}:${ref.externalId}`,
     }).job.id);
     archive('accepted', { valid: true, jobId: ids[0] ?? null });
     return ids;
   });
+  trace('webhook.queued', { payment: read.refs[0]?.externalId, job: jobIds[0] });
   kick();
   return done(200, 'accepted', { jobIds });
 }

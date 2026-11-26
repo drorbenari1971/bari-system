@@ -1,6 +1,7 @@
 // Entry point of the accounting / customers module, used by server.js.
 import './schema.js';
 import './sync.js'; // registers the sync job handlers
+import './paymentRequests.js'; // registers the payment job handlers
 import { startWorker } from './worker.js';
 import { startPolling } from './polling.js';
 import { startWebhookReceiver } from './webhookReceiver.js';

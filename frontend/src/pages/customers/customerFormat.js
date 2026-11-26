@@ -49,5 +49,26 @@ export const ACTIONS = {
   'customer.removed_in_source': 'הוסר ב-Morning',
   'customer.restored_in_source': 'חזר ב-Morning',
   'customer.deleted': 'הלקוח נמחק',
+  'customer.restored_after_delete': 'הלקוח חזר (הזמנה חדשה)',
 };
 export const SOURCES = { manual: 'ידני', polling: 'סנכרון תקופתי', system: 'מערכת', webhook: 'Webhook', replay: 'הרצה חוזרת' };
+
+// ---- Payment requests ("שלח בקשת תשלום")
+export const PAYMENT_STATUS = {
+  creating: { label: 'נוצרת', cls: 'bg-charcoal-50 text-charcoal-600' },
+  pending: { label: 'ממתין לתשלום', cls: 'bg-amber-50 text-amber-700' },
+  paid: { label: 'שולם', cls: 'bg-sage-50 text-sage-700' },
+  failed: { label: 'נכשל', cls: 'bg-red-50 text-red-700' },
+  cancelled: { label: 'בוטל', cls: 'bg-charcoal-50 text-charcoal-600' },
+  refunded: { label: 'הוחזר', cls: 'bg-sky-50 text-sky-700' },
+};
+
+/**
+ * A wa.me link that opens WhatsApp with the message ready; the owner sends it. Israeli numbers are
+ * written in international form (0501234567 -> 972501234567). No phone: WhatsApp asks for one.
+ */
+export function whatsappLink(phone, message) {
+  const digits = String(phone ?? '').replace(/\D/g, '');
+  const intl = digits.startsWith('972') ? digits : digits.startsWith('0') ? `972${digits.slice(1)}` : digits;
+  return `https://wa.me/${intl}?text=${encodeURIComponent(message)}`;
+}

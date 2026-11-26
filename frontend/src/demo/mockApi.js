@@ -310,8 +310,9 @@ const routes = [
   ['GET', /^\/accounting\/audit$/, () => ({ items: [], total: 0, page: 1, pageSize: 20 })],
   ['GET', /^\/accounting\/flags$/, () => [
     ['webhooks', 'קבלת אירועים מ-Morning (Webhooks)'], ['polling', 'סנכרון תקופתי'], ['autoSync', 'כל התזמונים האוטומטיים'],
-    ['biCache', 'סיכומי BI מוכנים מראש'], ['liveDashboard', 'עדכונים חיים במסכים'],
-  ].map(([key, label]) => ({ key, label, enabled: key !== 'webhooks', lockedByEnv: false }))],
+    ['biCache', 'סיכומי BI מוכנים מראש'], ['liveDashboard', 'עדכונים חיים במסכים'], ['paymentRequests', 'גבייה דרך Morning (בקשות תשלום)'],
+  ].map(([key, label]) => ({ key, label, enabled: key !== 'webhooks' && key !== 'paymentRequests', lockedByEnv: false }))],
+  ['GET', /^\/accounting\/payment-requests$/, () => []],
   ['PUT', /^\/accounting\/flags\/[\w]+$/, () => fail('גרסת הדגמה בדפדפן – אי אפשר לשנות מתגים')],
   // customers screen: fictional customers and receipts (demo/customersDemo.js)
   ['GET', /^\/accounting\/customers$/, (db, m, body, params) => demoCustomers(params)],

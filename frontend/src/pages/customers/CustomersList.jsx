@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { Users, Repeat, Wallet, UserRound, Search, Download, ChevronLeft, ChevronRight, FilePlus2, Trash2 } from 'lucide-react';
 import NewOrderForm from './NewOrderForm.jsx';
 import OrdersAttention from './OrdersAttention.jsx';
+import PaymentsAttention from './PaymentsAttention.jsx';
 import DeleteCustomerDialog from './DeleteCustomerDialog.jsx';
 import { api, STATIC_DEMO } from '../../api.js';
 import { fmtNum } from '../../constants.js';
@@ -54,7 +55,8 @@ export default function CustomersList({ onOpen }) {
           : <button className="btn-primary" onClick={() => setOrdering(true)}><FilePlus2 className="h-4 w-4" /> הזמנה חדשה</button>}
       </div>
       {!STATIC_DEMO && <OrdersAttention refreshKey={refreshKey} onChanged={() => setRefreshKey((k) => k + 1)} />}
-      {!STATIC_DEMO && <NewOrderForm open={ordering} onClose={() => setOrdering(false)} onIssued={() => setRefreshKey((k) => k + 1)} />}
+      {!STATIC_DEMO && <PaymentsAttention refreshKey={refreshKey} onChanged={() => setRefreshKey((k) => k + 1)} />}
+      {!STATIC_DEMO && <NewOrderForm open={ordering} onClose={() => { setOrdering(false); setRefreshKey((k) => k + 1); }} onIssued={() => setRefreshKey((k) => k + 1)} />}
       {!STATIC_DEMO && <DeleteCustomerDialog customerId={deleting} onClose={() => setDeleting(null)} onDeleted={() => { setDeleting(null); setRefreshKey((k) => k + 1); }} />}
       {s && (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

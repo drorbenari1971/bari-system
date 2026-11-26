@@ -7,6 +7,8 @@
 //   - a create call that failed without a clear answer (network, timeout, server error) is never
 //     retried automatically: the order becomes 'uncertain' until reconcileOrder() checks the provider.
 // Steps: draft -> client_created -> issuing -> issued | failed | uncertain.
+// Collected online instead (paymentRequests.js): draft -> client_created -> awaiting_payment -> paid;
+// a cancelled or expired payment request sends the order back to failed, to be completed another way.
 import './schema.js'; // tables must exist before statements are prepared
 import { db, nowIso } from '../db.js';
 import { getConnection } from './connections.js';
@@ -15,6 +17,8 @@ import { upsertCustomerRecord } from './customerStore.js';
 import { upsertDocument } from './documentStore.js';
 import { linkIdentities } from './identity.js';
 import { assertNewCustomer } from './customerMatch.js';
+import { restoreDeletedCard } from './customerDelete.js';
+import { getMethod } from './paymentMethods.js';
 import { normalizePhone, normalizeEmail, normalizeName } from './model.js';
 import * as queue from './queue.js';
 import { kick } from './worker.js';
@@ -22,11 +26,10 @@ import { AccountingError } from './errors.js';
 import { tx } from './tx.js';
 import * as audit from './audit.js';
 
-export const METHODS = ['app', 'bank_transfer', 'cash', 'card', 'other'];
+export const METHODS = ['app', 'bank_transfer', 'cash', 'card', 'paypal', 'other'];
 export const APPS = ['Bit', 'PayBox', 'Pay', 'Google Pay', 'Apple Pay'];
 const MAX_LINES = 30;
 const MAX_PRICE_AGOROT = 10_000_000; // 100,000 ₪ per unit
-const CATALOG_TTL_MS = 5 * 60_000;
 const ORDER_KEY_RE = /^[A-Za-z0-9-]{8,64}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ISSUE_MATCH_WINDOW_MS = 10 * 60_000;
@@ -80,8 +83,10 @@ function existingCustomer(connectionId, customerId) {
 /**
  * Validates the form and returns the canonical order. Throws Hebrew validation errors.
  * Money is in agorot. Card and bank numbers are not accepted at all.
+ * With `paymentMethod` the order is collected online: the payment comes from the provider, so the
+ * form's payment fields are not required; the method and amount are recorded for the receipt.
  */
-export function normalizeOrder(connectionId, input = {}, today = localToday()) {
+export function normalizeOrder(connectionId, input = {}, today = localToday(), { paymentMethod } = {}) {
   const ci = input.customer ?? {};
   let customer;
   if (ci.mode === 'existing') {
@@ -119,7 +124,7 @@ export function normalizeOrder(connectionId, input = {}, today = localToday()) {
   const total = lines.reduce((n, l) => n + Math.round(l.quantity * l.unitPrice), 0);
   if (total <= 0) throw invalid('סכום ההזמנה חייב להיות גדול מאפס');
 
-  const pi = input.payment ?? {};
+  const pi = paymentMethod ? { ...getMethod(paymentMethod)?.receipt, amount: total, date: today, reference: '' } : input.payment ?? {};
   if (!METHODS.includes(pi.method)) throw invalid('בחרו אמצעי תשלום');
   if (pi.method === 'app' && !APPS.includes(pi.app)) throw invalid('בחרו את אפליקציית התשלום');
   if (Number(pi.amount) !== total) throw invalid('סכום התשלום חייב להיות שווה לסכום ההזמנה');
@@ -139,18 +144,6 @@ export function normalizeOrder(connectionId, input = {}, today = localToday()) {
   return { customer, lines, payment, receipt, total };
 }
 
-// ---- catalog
-const catalogCache = new Map();
-export async function catalog(connectionId) {
-  const { conn, provider } = requireConnection(connectionId);
-  const hit = catalogCache.get(conn.id);
-  if (hit && Date.now() - hit.at < CATALOG_TTL_MS) return hit.items;
-  const items = await provider.listItems(conn, providerDeps);
-  catalogCache.set(conn.id, { at: Date.now(), items });
-  return items;
-}
-export const clearCatalogCache = () => catalogCache.clear();
-
 /** The receipt as a PDF before issuing it (nothing is created). */
 export async function previewOrder(connectionId, input) {
   const { conn, provider } = requireConnection(connectionId);
@@ -160,7 +153,7 @@ export async function previewOrder(connectionId, input) {
 
 // ---- orders
 const parse = (r) => (r ? { ...r, data: JSON.parse(r.data) } : null);
-const getRow = (id) => parse(db.prepare('SELECT * FROM acc_orders WHERE id = ?').get(id));
+export const getRow = (id) => parse(db.prepare('SELECT * FROM acc_orders WHERE id = ?').get(id));
 const byKey = (key) => parse(db.prepare('SELECT * FROM acc_orders WHERE order_key = ?').get(key));
 
 /** What the screen sees. */
@@ -176,7 +169,8 @@ export function orderView(row) {
   };
 }
 
-function setStatus(id, fields, auditEntry) {
+/** Updates the order's step fields, with its audit entry in the same transaction. */
+export function setStatus(id, fields, auditEntry) {
   const keys = Object.keys(fields);
   tx(() => {
     db.prepare(`UPDATE acc_orders SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...keys.map((k) => fields[k]), nowIso(), id);
@@ -209,16 +203,29 @@ async function importDocument(provider, conn, externalId, orderId) {
 }
 
 /**
- * Creates (or continues) the order with this key: the client card if needed, then the receipt.
- * @returns {object} orderView
+ * Order steps after which nothing may be created again for the same order key: a receipt was (or may
+ * have been) issued, or the order is being collected online.
  */
-export async function submitOrder(connectionId, orderKey, input) {
+export const FINAL_STATUSES = ['issued', 'issuing', 'uncertain', 'awaiting_payment', 'paid'];
+
+/**
+ * Shared first step of every way to complete an order (issue a receipt now, or send a payment
+ * request): validates the input, refuses a duplicate new customer, and saves the order row before any
+ * provider call. A repeated key continues the same order.
+ * @param {number} connectionId
+ * @param {string} orderKey  one per opened form
+ * @param {object} input     the form's order
+ * @param {{ paymentMethod?: string }} [options]  paymentMethod: the order is collected online with this method
+ * @returns {{ conn: object, provider: object, row: object, order: object, finalView: object|null }}
+ *   finalView: the order as it stands, when it is already past the point of creating anything
+ */
+export function prepareOrder(connectionId, orderKey, input, { paymentMethod } = {}) {
   if (!ORDER_KEY_RE.test(String(orderKey ?? ''))) throw invalid('מזהה הזמנה לא תקין');
   const { conn, provider } = requireConnection(connectionId);
 
   let row = byKey(orderKey);
-  if (row && ['issued', 'issuing', 'uncertain'].includes(row.status)) return orderView(row); // never issue twice
-  const order = normalizeOrder(conn.id, input);
+  if (row && FINAL_STATUSES.includes(row.status)) return { conn, provider, row, order: row.data, finalView: orderView(row) };
+  const order = normalizeOrder(conn.id, input, localToday(), { paymentMethod });
   // The last line of defense against duplicates: re-checked now, before anything is saved or created.
   if (order.customer.mode === 'new' && !row?.customer_external_id) assertNewCustomer(order.customer);
   if (row) {
@@ -239,28 +246,50 @@ export async function submitOrder(connectionId, orderKey, input) {
     });
     row = getRow(id);
   }
+  return { conn, provider, row, order, finalView: null };
+}
 
-  // 1. The client card at the provider (new customers, and receipt-only customers without a card).
-  if (!order.customer.externalId) {
-    let created = row.client_uncertain ? await findCreatedClient(provider, conn, order.customer) : null;
-    if (!created) {
-      try {
-        created = await provider.createCustomer(conn, order.customer, providerDeps);
-      } catch (err) {
-        setStatus(row.id, { status: 'failed', error: err.message, client_uncertain: err.uncertain ? 1 : 0 }, { action: 'order.failed', after: { step: 'client', error: err.message, uncertain: !!err.uncertain } });
-        return orderView(getRow(row.id));
-      }
+/**
+ * Shared second step: the client card at the provider, for new customers and for receipt-only
+ * customers without a card. Updates `order.customer` with the card.
+ * @returns {Promise<object|null>} null when the order has a card; the failed order view otherwise
+ */
+export async function ensureClientCard({ conn, provider, row, order }) {
+  if (order.customer.externalId) return null;
+  let created = row.client_uncertain ? await findCreatedClient(provider, conn, order.customer) : null;
+  if (!created) {
+    try {
+      created = await provider.createCustomer(conn, order.customer, providerDeps);
+    } catch (err) {
+      setStatus(row.id, { status: 'failed', error: err.message, client_uncertain: err.uncertain ? 1 : 0 }, { action: 'order.failed', after: { step: 'client', error: err.message, uncertain: !!err.uncertain } });
+      return orderView(getRow(row.id));
     }
-    // An existing local customer (e.g. known only from receipts) keeps its history: the new card joins it.
-    if (order.customer.customerId) linkIdentities(order.customer.customerId, conn.id, created);
-    upsertCustomerRecord(conn.id, created, { source: 'manual' });
-    const customerId = db.prepare("SELECT customer_id FROM customer_identities WHERE connection_id = ? AND kind = 'external_id' AND value = ?").get(conn.id, created.externalId).customer_id;
-    order.customer = { ...order.customer, externalId: created.externalId, customerId };
-    setStatus(row.id, { status: 'client_created', customer_external_id: created.externalId, customer_id: customerId, client_uncertain: 0, data: JSON.stringify(order) },
-      { action: 'order.client_created', externalId: created.externalId, after: { name: order.customer.name } });
   }
+  // The provider may answer with a card it already had (Morning: same details), possibly one the owner
+  // deleted here: ordering for that customer again brings it back.
+  tx(() => restoreDeletedCard(conn.id, created.externalId));
+  // An existing local customer (e.g. known only from receipts) keeps its history: the new card joins it.
+  if (order.customer.customerId) linkIdentities(order.customer.customerId, conn.id, created);
+  upsertCustomerRecord(conn.id, created, { source: 'manual' });
+  const customerId = db.prepare("SELECT customer_id FROM customer_identities WHERE connection_id = ? AND kind = 'external_id' AND value = ?").get(conn.id, created.externalId).customer_id;
+  order.customer = { ...order.customer, externalId: created.externalId, customerId };
+  setStatus(row.id, { status: 'client_created', customer_external_id: created.externalId, customer_id: customerId, client_uncertain: 0, data: JSON.stringify(order) },
+    { action: 'order.client_created', externalId: created.externalId, after: { name: order.customer.name } });
+  return null;
+}
 
-  // 2. The receipt. The 'issuing' step is saved first; a lost answer leaves the order uncertain.
+/**
+ * Issues the receipt for the order with this key: prepareOrder, ensureClientCard, then the receipt.
+ * @returns {Promise<object>} orderView
+ */
+export async function submitOrder(connectionId, orderKey, input) {
+  const prepared = prepareOrder(connectionId, orderKey, input);
+  if (prepared.finalView) return prepared.finalView; // never issue twice
+  const failed = await ensureClientCard(prepared);
+  if (failed) return failed;
+  const { conn, provider, row, order } = prepared;
+
+  // The receipt. The 'issuing' step is saved first; a lost answer leaves the order uncertain.
   setStatus(row.id, { status: 'issuing', issuing_at: nowIso(), error: null });
   let issued;
   try {
